@@ -910,8 +910,13 @@ fn ensure_registered(
 ) -> Result<(), String> {
     let name = kind.name(sid);
     if let Some(existing) = task(folder, &name)? {
-        let existing_mode = registered_elevation(&existing)?;
-        validate_task(&existing, sid, kind, existing_mode)?;
+        let existing_valid = registered_elevation(&existing)
+            .and_then(|existing_mode| validate_task(&existing, sid, kind, existing_mode))
+            .is_ok();
+        if !existing_valid {
+            // 若既有本账户受管任务已损坏或配置过旧，先移除再重建，避免安装器修复时被旧定义卡死。
+            remove_task(folder, sid, kind)?;
+        }
     }
     let executable = crate::elevation::validate_install()?;
     if !executable.is_file() {

@@ -23,7 +23,7 @@ DefaultGroupName=AgentsPads
 DisableDirPage=no
 DisableProgramGroupPage=yes
 UsePreviousAppDir=yes
-UsePreviousTasks=yes
+UsePreviousTasks=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -56,12 +56,16 @@ WelcomeLabel2=此安装程序将安装 AgentsPads {#AppVersion}。%n%n普通启�
 SelectDirLabel3=请选择安装位置。首次安装会优先选择合适的非 C 盘。
 WizardSelectTasks=选择启动方式
 SelectTasksDesc=始终使用同一个 AgentsPads 入口。
-SelectTasksLabel2=管理员模式可随时在应用设置中切换。
-FinishedLabel=AgentsPads 已安装。%n%n请从开始菜单打开“AgentsPads”，之后会按设置中选定的权限启动。%n%n安装程序不会自动启动应用。开机启动可在应用设置中另行开启。
+SelectTasksLabel2=管理员模式与开机启动均可随时在应用设置中切换。
+FinishedLabel=AgentsPads 已安装。%n%n请从开始菜单或桌面打开“AgentsPads”，之后会按设置中选定的权限启动。%n%n安装程序不会自动启动应用；管理员模式与开机启动均可随时在应用设置中调整。
 
 [Tasks]
-Name: "adminlaunch"; Description: "管理员启动 — 启用操控所有窗口的能力"; Flags: unchecked checkedonce
-Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
+Name: "adminlaunch"; Description: "管理员启动 — 启用操控所有窗口的能力"
+Name: "autostart"; Description: "开机自动启动 — 登录系统时自动启动 AgentsPads"
+Name: "desktopicon"; Description: "创建桌面快捷方式"
+
+[InstallDelete]
+Type: files; Name: "{commondesktop}\AgentsPads.lnk"; Tasks: not desktopicon
 
 [Files]
 Source: "validate-install-root.ps1"; Flags: dontcopy
@@ -84,6 +88,8 @@ var
   DefaultDirectoryCalculated: Boolean;
   DefaultInstallationDirectory: String;
   ExistingInstallationDirectory: String;
+  ExistingManagedInstallValid: Boolean;
+  TasksPrepopulated: Boolean;
 
 function ReadLocationResult: String;
 var
@@ -130,12 +136,58 @@ begin
   Result := DefaultInstallationDirectory;
 end;
 
+function HasValidManagedInstallationAt(const Directory: String): Boolean;
+var
+  Marker: AnsiString;
+begin
+  Result := False;
+  if Directory = '' then
+    Exit;
+  if not FileExists(Directory + '\managed-install.json') or
+    not FileExists(Directory + '\agentspads.exe') or
+    FileExists(Directory + '\launch-mode-initialization.pending') then
+    Exit;
+  if LoadStringFromFile(Directory + '\managed-install.json', Marker) then
+    Result := Trim(String(Marker)) = '{"schema":1,"product":"AgentsPads","channel":"stable"}';
+end;
+
+function HasExplicitTasksCommandLine: Boolean;
+var
+  CmdLine: String;
+begin
+  CmdLine := LowerCase(GetCmdTail);
+  Result := (Pos('/tasks=', CmdLine) > 0) or (Pos('-tasks=', CmdLine) > 0) or
+    (Pos('/mergetasks=', CmdLine) > 0) or (Pos('-mergetasks=', CmdLine) > 0);
+end;
+
+procedure PrepopulateExistingTaskSelections;
+var
+  StateText: String;
+begin
+  if TasksPrepopulated then
+    Exit;
+  TasksPrepopulated := True;
+  if (not ExistingManagedInstallValid) or HasExplicitTasksCommandLine then
+    Exit;
+  if WizardForm.TasksList.Items.Count < 3 then
+    Exit;
+  if RunLocationHelper('QueryState', ExistingInstallationDirectory) then begin
+    StateText := ReadLocationResult;
+    if StateText <> '' then begin
+      WizardForm.TasksList.Checked[0] := Pos('admin=1', StateText) > 0;
+      WizardForm.TasksList.Checked[1] := Pos('autostart=1', StateText) > 0;
+      WizardForm.TasksList.Checked[2] := Pos('desktop=1', StateText) > 0;
+    end;
+  end;
+end;
+
 procedure InitializeWizard;
 begin
   if RegQueryStringValue(HKLM64,
     'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AgentsPads.Managed.Stable_is1',
     'InstallLocation', ExistingInstallationDirectory) then begin
     ExistingInstallationDirectory := RemoveBackslashUnlessRoot(ExistingInstallationDirectory);
+    ExistingManagedInstallValid := HasValidManagedInstallationAt(ExistingInstallationDirectory);
     WizardForm.DirEdit.Text := ExistingInstallationDirectory;
     WizardForm.DirEdit.Enabled := False;
     WizardForm.DirBrowseButton.Enabled := False;
@@ -159,6 +211,7 @@ var
 begin
   Result := '';
   HadManagedInstallation := False;
+  PrepopulateExistingTaskSelections;
   if CheckForMutexes('Global\AgentsPads.Managed.Running,Global\AgentsPads.Managed.Maintenance') then begin
     Result := 'AgentsPads 或其更新操作仍在运行。请等待维护完成，并从托盘退出程序后重试。';
     Exit;
@@ -248,8 +301,21 @@ begin
       Exit;
     end;
   end;
-  if WizardIsTaskSelected('adminlaunch') then
-    ConfigureLaunch('--configure-admin-launch', '管理员启动设置未完成');
+  if WizardIsTaskSelected('adminlaunch') then begin
+    if not ConfigureLaunch('--configure-admin-launch', '管理员启动设置未完成') then
+      Exit;
+  end else if HadManagedInstallation then begin
+    if not ConfigureLaunch('--configure-normal-launch', '普通启动设置未完成') then
+      Exit;
+  end;
+  if WizardIsTaskSelected('autostart') then begin
+    if WizardIsTaskSelected('adminlaunch') then
+      ConfigureLaunch('--configure-autostart admin', '开机自动启动设置未完成')
+    else
+      ConfigureLaunch('--configure-autostart normal', '开机自动启动设置未完成');
+  end else begin
+    ConfigureLaunch('--configure-autostart off', '关闭开机自动启动未完成');
+  end;
 end;
 
 function RemoveLegacyAdminShortcut: Boolean;
@@ -324,6 +390,8 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if CurPageID = wpSelectTasks then
+    PrepopulateExistingTaskSelections;
   if (CurPageID = wpFinished) and InstalledFileInvalid then
     WizardForm.FinishedLabel.Caption := '安装未能完成。' + #13#10#13#10 +
       '请根据刚才的错误提示处理后重新安装，或按 README 的步骤恢复保留的旧版本。'

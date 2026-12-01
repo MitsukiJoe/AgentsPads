@@ -118,6 +118,8 @@ jobs:
   build-macos:
     name: Build macOS (ARM64)
     needs: prepare-version
+    # 故意使用空闲的 Intel macOS 节点配合 Xcode 通用 SDK 交叉编译原生 aarch64-apple-darwin (arm64) 产物；
+    # 切勿改回 macos-latest (arm64 池)，否则高峰期极易因抢不到托管机排队满 15 分钟直接超时失败。
     runs-on: macos-15-intel
     env:
       AGENTPAD_VERSION: ${{ needs.prepare-version.outputs.version }}

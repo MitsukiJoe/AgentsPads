@@ -1012,6 +1012,7 @@ pub fn exit_if_admin_maintenance() {
             Ok(())
         })(),
         "--unregister-admin-launch" if args.len() == 1 => (|| {
+            // 卸载清理严禁依赖桌面会话归属或完整安装记录校验，否则半残装或内置 Administrator 下会导致无法卸载死锁。
             if !is_elevated() {
                 return Err("卸载清理需要管理员权限".into());
             }
@@ -1032,6 +1033,16 @@ pub fn exit_if_admin_maintenance() {
             remember_launch_mode(crate::launch_mode::Mode::Normal)
                 .map_err(RememberModeError::message)
         })(),
+        "--configure-autostart"
+            if args.len() == 2 && matches!(args[1].as_str(), "normal" | "admin" | "off") =>
+        {
+            (|| {
+                // 安装器在 ssPostInstall 阶段持有 Global\AgentsPads.Managed.Install，
+                // 此处必须使用 allow_installer=true 的 maintenance_lock，不可混用 operation_lock()。
+                let _lock = maintenance_lock(true, false)?;
+                crate::managed_tasks::set_login_startup(args[1] != "off", args[1] == "admin")
+            })()
+        }
         "--repair-firewall" if args.len() == 1 => ensure_firewall_allowed(),
         "--remember-launch-mode" if args.len() == 2 => crate::launch_mode::Mode::parse(&args[1])
             .ok_or_else(|| "启动方式参数无效".to_string())

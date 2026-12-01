@@ -19,6 +19,7 @@ pluginManagement {
 
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
+    // release.yml 跟踪 Flutter stable 最新版；升级时须同步对齐 Gradle wrapper、AGP 与 Kotlin 三者下限。
     id("com.android.application") version "9.3.1" apply false
     id("org.jetbrains.kotlin.android") version "2.4.20" apply false
 }

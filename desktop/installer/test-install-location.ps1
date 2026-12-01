@@ -60,6 +60,21 @@ Assert-Equal (Select-InstallCandidate $drives 'G:\' { }) $null
 foreach ($bus in @('NVMe', 'SATA', 'SCSI', 'RAID', 'Virtual')) { Assert-Equal (Test-AutomaticBusType $bus) $true }
 foreach ($bus in @('USB', 'SD', 'MMC', 'iSCSI', 'Unknown', '')) { Assert-Equal (Test-AutomaticBusType $bus) $false }
 
+$adminJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mode":"admin"}')
+$normalJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mode":"normal"}')
+$betaJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"beta","mode":"admin"}')
+$extraJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mode":"admin","extra":1}')
+Assert-Equal (Format-ExistingTaskSelectionState $adminJson $false $true $false) 'admin=1;autostart=1;desktop=0'
+Assert-Equal (Format-ExistingTaskSelectionState $normalJson $false $false $true) 'admin=0;autostart=0;desktop=1'
+Assert-Equal (Format-ExistingTaskSelectionState $normalJson $true $true $true) 'admin=1;autostart=1;desktop=1'
+Assert-Equal (Format-ExistingTaskSelectionState $betaJson $false $false $false) 'admin=0;autostart=0;desktop=0'
+Assert-Equal (Format-ExistingTaskSelectionState $extraJson $false $false $false) 'admin=0;autostart=0;desktop=0'
+Assert-Equal (Format-ExistingTaskSelectionState $null $false $true $true) 'admin=0;autostart=1;desktop=1'
+if ((Get-ExistingTaskSelectionState) -notmatch '^admin=[01];autostart=[01];desktop=[01]$') {
+    throw 'Unexpected existing task selection state format.'
+}
+$script:Checks++
+
 $existing = Get-ExistingInstallDirectory
 if ($existing) {
     Assert-Equal (Get-DefaultInstallDirectory) $existing

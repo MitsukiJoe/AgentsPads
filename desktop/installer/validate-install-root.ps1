@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Select', 'Validate', 'Prepare', 'ProtectRegistration', 'Functions')]
+    [ValidateSet('Select', 'Validate', 'Prepare', 'ProtectRegistration', 'QueryState', 'Functions')]
     [string]$Mode = 'Validate',
     [string]$InstallDirectory,
     [string]$OutputPath
@@ -255,6 +255,47 @@ function Protect-InstallationRegistration([string]$Directory) {
     } finally { $base.Dispose() }
 }
 
+function Test-SavedAdminLaunchMode([byte[]]$Bytes) {
+    if (-not $Bytes -or $Bytes.Length -eq 0 -or $Bytes.Length -gt 256) { return $false }
+    try {
+        $text = [Text.Encoding]::UTF8.GetString($Bytes)
+        $parsed = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+        $names = @($parsed.PSObject.Properties | Select-Object -ExpandProperty Name | Sort-Object)
+        if (($names -join ',') -ne 'channel,mode,schema') { return $false }
+        return ($parsed.schema -eq 1 -and $parsed.channel -eq 'stable' -and $parsed.mode -eq 'admin')
+    } catch {
+        return $false
+    }
+}
+
+function Format-ExistingTaskSelectionState([byte[]]$LaunchModeBytes, [bool]$ShellAlwaysElevated, [bool]$AutostartEnabled, [bool]$DesktopShortcutExists) {
+    $admin = $ShellAlwaysElevated -or (Test-SavedAdminLaunchMode $LaunchModeBytes)
+    return "admin=$([int]$admin);autostart=$([int]$AutostartEnabled);desktop=$([int]$DesktopShortcutExists)"
+}
+
+function Get-ExistingTaskSelectionState {
+    $sid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    $systemPolicy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue
+    $shellAlwaysElevated = $false
+    if ($systemPolicy) {
+        if ($systemPolicy.EnableLUA -eq 0) { $shellAlwaysElevated = $true }
+        elseif ($sid -match '-500$' -and $systemPolicy.FilterAdministratorToken -ne 1) { $shellAlwaysElevated = $true }
+    }
+    $launchModeBytes = $null
+    $launchModePath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)) 'AgentsPads\launch-mode.json'
+    if (Test-Path -LiteralPath $launchModePath) {
+        $item = Get-Item -LiteralPath $launchModePath -Force -ErrorAction SilentlyContinue
+        if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 256) {
+            $launchModeBytes = [IO.File]::ReadAllBytes($launchModePath)
+        }
+    }
+    $autostartTask = Get-ScheduledTask -TaskPath '\' -TaskName "AgentsPads.Managed.$sid.Autostart" -ErrorAction SilentlyContinue
+    $autostartEnabled = [bool]($autostartTask -and $autostartTask.State -ne 'Disabled')
+    $desktopPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'AgentsPads.lnk'
+    $desktopExists = Test-Path -LiteralPath $desktopPath
+    return Format-ExistingTaskSelectionState $launchModeBytes $shellAlwaysElevated $autostartEnabled $desktopExists
+}
+
 function Write-LocationResult([string]$Text) {
     if ($OutputPath) { [IO.File]::WriteAllText($OutputPath, $Text, [Text.UTF8Encoding]::new($true)) }
     else { Write-Output $Text }
@@ -267,6 +308,7 @@ try {
         'Validate' { Assert-InstallDirectory $InstallDirectory | Out-Null }
         'Prepare' { New-ProtectedInstallDirectory $InstallDirectory }
         'ProtectRegistration' { Protect-InstallationRegistration $InstallDirectory }
+        'QueryState' { Write-LocationResult (Get-ExistingTaskSelectionState) }
     }
     exit 0
 } catch {
