@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "tag_name": "v0.2.8",
+  "version": "0.2.8",
+  "release_url": "https://github.com/MitsukiJoe/AgentsPads/releases/tag/v0.2.8",
+  "body": "**Full Changelog**: https://github.com/MitsukiJoe/AgentsPads/compare/v0.2.7...v0.2.8\n",
+  "assets": {
+    "windows": {
+      "name": "agentspads-windows-x64.exe",
+      "url": "https://github.com/MitsukiJoe/AgentsPads/releases/download/v0.2.8/agentspads-windows-x64.exe",
+      "sha256": "40e4f56b7b000a4823255169d0fbf290b19ace6c8b7f2e72086e7f4514b51e22"
+    },
+    "macos": {
+      "name": "agentspads-macos-arm64.zip",
+      "url": "https://github.com/MitsukiJoe/AgentsPads/releases/download/v0.2.8/agentspads-macos-arm64.zip",
+      "sha256": "5f90d3d2cef51da2952e8224d9451b62848da78586d2f68dbfaa14949750119e"
+    },
+    "android": {
+      "name": "agentspads.apk",
+      "url": "https://github.com/MitsukiJoe/AgentsPads/releases/download/v0.2.8/agentspads.apk",
+      "sha256": "b94389e76f9293782914a02c044e7fbd84ebbd153f116205be31af3823bb25c2"
+    }
+  }
+}
