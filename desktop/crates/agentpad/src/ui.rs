@@ -231,6 +231,8 @@ pub struct PairingApp {
     window_h: f32,
     #[cfg(windows)]
     run_as_admin: bool,
+    #[cfg(windows)]
+    admin_locked: bool,
     /// Pending admin-mode switch (target state) awaiting the user's confirmation.
     #[cfg(windows)]
     admin_confirm: Option<bool>,
@@ -411,6 +413,8 @@ impl PairingApp {
             window_h: 0.0,
             #[cfg(windows)]
             run_as_admin: crate::elevation::is_elevated(),
+            #[cfg(windows)]
+            admin_locked: crate::elevation::desktop_always_elevated(),
             #[cfg(windows)]
             admin_confirm: None,
             autostart_enabled: crate::autostart::enabled(),
@@ -1289,22 +1293,34 @@ impl PairingApp {
                     ui.add_space(14.0);
                     hline(ui, p);
                     ui.add_space(14.0);
-                    let mut on = self.run_as_admin;
-                    if switch_block(
-                        ui,
-                        "管理员模式",
-                        if crate::elevation::is_elevated() {
-                            "当前已提权，可控制管理员窗口"
-                        } else {
-                            "当前普通权限，无法控制管理员窗口"
-                        },
-                        Some(ADMIN_HELP),
-                        "admin",
-                        &mut on,
-                        p,
-                    ) {
-                        // Switching changes the pairing key, so ask first.
-                        self.admin_confirm = Some(on);
+                    if self.admin_locked {
+                        locked_on_switch_block(
+                            ui,
+                            "管理员模式",
+                            "当前 Windows 账户默认以管理员运行，始终可控制所有窗口",
+                            Some(ADMIN_HELP),
+                            "admin-locked",
+                            "当前 Windows 桌面本身以管理员身份运行，不支持降级为普通权限",
+                            p,
+                        );
+                    } else {
+                        let mut on = self.run_as_admin;
+                        if switch_block(
+                            ui,
+                            "管理员模式",
+                            if crate::elevation::is_elevated() {
+                                "当前已提权，可控制管理员窗口"
+                            } else {
+                                "当前普通权限，无法控制管理员窗口"
+                            },
+                            Some(ADMIN_HELP),
+                            "admin",
+                            &mut on,
+                            p,
+                        ) {
+                            // Switching changes the pairing key, so ask first.
+                            self.admin_confirm = Some(on);
+                        }
                     }
                     admin_handoff_warning(ui, p);
                 }
@@ -2067,6 +2083,34 @@ fn admin_handoff_warning(ui: &mut egui::Ui, p: Pal) {
     let galley = ui.painter().layout_job(job);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, galley.size().y), egui::Sense::hover());
     ui.painter().galley(rect.min, galley, p.warn);
+}
+
+#[cfg(windows)]
+fn locked_on_switch_block(
+    ui: &mut egui::Ui,
+    label: &str,
+    desc: &str,
+    help: Option<&str>,
+    id: &str,
+    tooltip: &str,
+    p: Pal,
+) {
+    let row = labeled_block(ui, label, desc, help, 40.0, p);
+    let sw = egui::Rect::from_min_size(
+        egui::pos2(row.right() - 40.0, row.center().y - 12.0),
+        Vec2::new(40.0, 24.0),
+    );
+    let _ = ui
+        .interact(sw, ui.id().with(id), egui::Sense::hover())
+        .on_hover_text(tooltip);
+    let rad = sw.height() / 2.0;
+    ui.painter()
+        .rect_filled(sw, rad, with_alpha(p.accent, 0.55));
+    ui.painter().circle_filled(
+        egui::pos2(sw.right() - rad, sw.center().y),
+        rad - 2.5,
+        with_alpha(egui::Color32::WHITE, 0.85),
+    );
 }
 
 fn switch_block(

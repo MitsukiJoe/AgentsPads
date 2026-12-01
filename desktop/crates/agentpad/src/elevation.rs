@@ -26,6 +26,18 @@ pub fn is_elevated() -> bool {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn desktop_always_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        is_elevated() && crate::managed_tasks::desktop_shell_elevated().unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn relaunched() -> bool {
     std::env::args().any(|a| a == "--elevated" || a == "--ready-challenge")
 }
@@ -156,17 +168,26 @@ fn preferred_mode() -> crate::launch_mode::Mode {
 }
 
 #[cfg(windows)]
-fn write_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), String> {
-    if is_elevated() || !installed() {
-        return Err("启动方式只能由已安装程序的普通权限助手保存".into());
-    }
-    crate::managed_tasks::validate_desktop_user()?;
+fn save_launch_mode_checked(mode: crate::launch_mode::Mode) -> Result<(), String> {
     let path = launch_preference_path();
     if !no_reparse_ancestors(&path) {
         return Err("启动方式保存位置已被重定向".into());
     }
     crate::launch_mode::save_at(&path, mode, env!("AGENTPAD_CHANNEL"))
-        .map_err(|_| "无法保存默认启动方式，请检查用户数据目录权限或安全软件提示".into())
+        .map_err(|_| "无法保存默认启动方式，请检查用户数据目录权限或安全软件提示".to_string())?;
+    if preferred_mode() != mode {
+        return Err("默认启动方式未能保存，请检查用户数据目录权限或安全软件提示".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), String> {
+    if is_elevated() || !installed() {
+        return Err("启动方式只能由已安装程序的普通权限助手保存".into());
+    }
+    crate::managed_tasks::validate_desktop_user()?;
+    save_launch_mode_checked(mode)
 }
 
 #[cfg(windows)]
@@ -205,8 +226,14 @@ fn remember_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), RememberMo
             "请从正式安装程序保存启动方式".into(),
         ));
     }
+    let exe = validate_install()?;
+    // Inherently-elevated desktops (e.g. built-in Administrator with FilterAdministratorToken=0
+    // or UAC EnableLUA=0) have no unprivileged medium token, so persist directly in-process.
+    if crate::managed_tasks::desktop_shell_elevated().map_err(RememberModeError::Finished)? {
+        return save_launch_mode_checked(mode).map_err(RememberModeError::Finished);
+    }
     let child = launch_same_user(
-        &validate_install()?,
+        &exe,
         &["--remember-launch-mode".into(), mode.argument().into()],
         false,
     )?;
@@ -798,6 +825,9 @@ pub fn begin_switch(elevated: bool) -> Result<(), String> {
     if elevated == is_elevated() {
         return Ok(());
     }
+    if !elevated && desktop_always_elevated() {
+        return Err("当前 Windows 账户默认以管理员权限运行，没有可切换的普通权限模式".into());
+    }
     let exe = validate_install()?;
     if elevated && !enabled() {
         install_task(false)?;
@@ -982,7 +1012,10 @@ pub fn exit_if_admin_maintenance() {
             Ok(())
         })(),
         "--unregister-admin-launch" if args.len() == 1 => (|| {
-            let _lock = maintenance_lock(true, false)?;
+            if !is_elevated() {
+                return Err("卸载清理需要管理员权限".into());
+            }
+            let _lock = maintenance_lock(true, false).ok();
             remove_firewall_rules();
             crate::managed_tasks::unregister_all()
         })(),
@@ -1060,6 +1093,26 @@ fn launch_admin_entry() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn login_startup_allowed(is_elevated: bool, shell_elevated: bool) -> bool {
+    !is_elevated || shell_elevated
+}
+
+#[cfg(any(windows, test))]
+fn startup_mode_transition(
+    desired_admin: bool,
+    is_elevated: bool,
+    shell_elevated: bool,
+) -> Option<bool> {
+    if desired_admin && !is_elevated {
+        Some(true)
+    } else if !desired_admin && is_elevated && !shell_elevated {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 pub fn prepare_startup() -> Result<bool, String> {
     image_hash()?;
@@ -1081,16 +1134,20 @@ pub fn prepare_startup() -> Result<bool, String> {
             "系统没有授予管理员权限。当前账户或 Windows 管理员保护可能不支持此启动方式。".into(),
         );
     }
-    if std::env::args().any(|s| s == "--login-startup") && is_elevated() {
-        return Err("普通登录入口得到了非预期的管理员权限，已停止启动。".into());
-    }
-    if is_elevated() {
+    let shell_elevated = if is_elevated() {
         if !installed() {
             return Err(
                 "请先安装，再通过管理员入口启动；下载副本不能作为管理员正式程序运行。".into(),
             );
         }
-        crate::managed_tasks::validate_desktop_user()?;
+        crate::managed_tasks::desktop_shell_elevated()?
+    } else {
+        false
+    };
+    if std::env::args().any(|s| s == "--login-startup")
+        && !login_startup_allowed(is_elevated(), shell_elevated)
+    {
+        return Err("普通登录入口得到了非预期的管理员权限，已停止启动。".into());
     }
     if installed() {
         ensure_launch_initialized(&installed_executable()?)?;
@@ -1112,27 +1169,30 @@ pub fn prepare_startup() -> Result<bool, String> {
         }
         if follow_preference {
             let desired = preferred_mode() == crate::launch_mode::Mode::Admin;
-            if desired && !is_elevated() {
-                launch_admin_entry()?;
-                return Ok(false);
-            }
-            if !desired && is_elevated() {
-                let challenge = uuid::Uuid::new_v4().to_string();
-                let child = launch_same_user(
-                    &validate_install()?,
-                    &["--ready-challenge".into(), challenge.clone()],
-                    false,
-                )?;
-                let pid = unsafe {
-                    windows::Win32::System::Threading::GetProcessId(
-                        windows::Win32::Foundation::HANDLE(child.as_raw_handle()),
-                    )
-                };
-                if let Err(reason) = wait_ready(&hash, false, &challenge, Some(pid)) {
-                    stop_spawned(&child)?;
-                    return Err(reason);
+            match startup_mode_transition(desired, is_elevated(), shell_elevated) {
+                Some(true) => {
+                    launch_admin_entry()?;
+                    return Ok(false);
                 }
-                return Ok(false);
+                Some(false) => {
+                    let challenge = uuid::Uuid::new_v4().to_string();
+                    let child = launch_same_user(
+                        &validate_install()?,
+                        &["--ready-challenge".into(), challenge.clone()],
+                        false,
+                    )?;
+                    let pid = unsafe {
+                        windows::Win32::System::Threading::GetProcessId(
+                            windows::Win32::Foundation::HANDLE(child.as_raw_handle()),
+                        )
+                    };
+                    if let Err(reason) = wait_ready(&hash, false, &challenge, Some(pid)) {
+                        stop_spawned(&child)?;
+                        return Err(reason);
+                    }
+                    return Ok(false);
+                }
+                None => {}
             }
         }
         claim_app_slot()?;
@@ -1577,5 +1637,21 @@ mod tests {
             r"v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=9618|App=D:\AgentsPads\agentspads.exe|Name=AgentsPads|",
         ];
         assert!(evaluate_firewall_rules(exe, allow_all_profiles));
+    }
+
+    #[test]
+    fn inherently_elevated_desktop_shell_skips_medium_relaunch_and_allows_login_startup() {
+        // Split-token UAC desktop (shell_elevated = false)
+        assert_eq!(startup_mode_transition(false, false, false), None);
+        assert_eq!(startup_mode_transition(true, false, false), Some(true));
+        assert_eq!(startup_mode_transition(false, true, false), Some(false));
+        assert_eq!(startup_mode_transition(true, true, false), None);
+        assert!(login_startup_allowed(false, false));
+        assert!(!login_startup_allowed(true, false));
+
+        // Built-in Administrator / EnableLUA=0 desktop (shell_elevated = true)
+        assert_eq!(startup_mode_transition(false, true, true), None);
+        assert_eq!(startup_mode_transition(true, true, true), None);
+        assert!(login_startup_allowed(true, true));
     }
 }

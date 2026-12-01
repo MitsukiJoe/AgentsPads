@@ -286,7 +286,12 @@ fn same_path(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
 }
 
-pub fn validate_desktop_user() -> Result<(), String> {
+/// Verifies that the current process runs in the same interactive session (> 0)
+/// and under the exact same user SID as the Windows desktop shell (`explorer.exe`).
+/// Returns `Ok(true)` when `explorer.exe` itself runs elevated (for example, the
+/// built-in `Administrator` account with `FilterAdministratorToken=0` or a system
+/// with UAC `EnableLUA=0`), meaning no unprivileged medium token exists in this session.
+pub fn desktop_shell_elevated() -> Result<bool, String> {
     let current = current_token()?;
     let current = HANDLE(current.as_raw_handle());
     let session = session_for(unsafe { GetCurrentProcessId() })?;
@@ -308,21 +313,29 @@ pub fn validate_desktop_user() -> Result<(), String> {
         || token_session(current)? != session
         || token_session(shell_token)? != session
         || token_sid(current)? != token_sid(shell_token)?
-        || token_elevated(shell_token)?
         || !same_path(&process_image(process)?, &explorer_path()?)
     {
         return Err(
             "此管理员授权不属于当前桌面账户；不支持使用另一账户或隔离管理员身份建立静默启动".into(),
         );
     }
-    Ok(())
+    token_elevated(shell_token)
 }
 
-fn require_admin() -> Result<(), String> {
+pub fn validate_desktop_user() -> Result<(), String> {
+    desktop_shell_elevated().map(|_| ())
+}
+
+fn require_elevated_token() -> Result<(), String> {
     let token = current_token()?;
     if !token_elevated(HANDLE(token.as_raw_handle()))? {
         return Err("修改管理员启动授权需要管理员权限".into());
     }
+    Ok(())
+}
+
+fn require_admin() -> Result<(), String> {
+    require_elevated_token()?;
     validate_desktop_user()
 }
 
@@ -969,7 +982,9 @@ pub fn register() -> Result<(), String> {
 }
 
 pub fn unregister_all() -> Result<(), String> {
-    require_admin()?;
+    // Uninstallation only requires an elevated administrator token; it must never
+    // block on desktop shell ownership, headless sessions, or stale task definitions.
+    require_elevated_token()?;
     with_folder(|folder| {
         let tasks = unsafe { folder.GetTasks(TASK_ENUM_HIDDEN.0) }
             .map_err(|e| error("无法读取已安装的管理员启动任务", e))?;
@@ -987,15 +1002,7 @@ pub fn unregister_all() -> Result<(), String> {
         }
         let mut failures = Vec::new();
         for (sid, kind) in candidates {
-            let remove = || {
-                let Some(registered) = task(folder, &kind.name(&sid))? else {
-                    return Ok(());
-                };
-                let elevated = registered_elevation(&registered)?;
-                validate_task_definition(&registered, &sid, kind, elevated)?;
-                remove_task(folder, &sid, kind)
-            };
-            if let Err(reason) = remove() {
+            if let Err(reason) = remove_task(folder, &sid, kind) {
                 failures.push(reason);
             }
         }
@@ -1102,6 +1109,9 @@ pub fn set_login_startup(enabled: bool, elevated: bool) -> Result<(), String> {
             return remove_task(folder, &sid, Kind::Autostart);
         }
         if elevated {
+            if task(folder, &Kind::Admin.name(&sid))?.is_none() {
+                ensure_registered(folder, &sid, Kind::Admin, true)?;
+            }
             let admin = task(folder, &Kind::Admin.name(&sid))?.ok_or("请先授权管理员启动")?;
             validate_task(&admin, &sid, Kind::Admin, true)?;
             if !unsafe { admin.Enabled() }
