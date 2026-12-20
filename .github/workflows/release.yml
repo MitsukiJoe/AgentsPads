@@ -307,7 +307,7 @@ jobs:
         working-directory: android
         run: |
           flutter pub get
-          flutter test
+          flutter test --no-pub
 
       - name: Configure Android release signing
         shell: bash
@@ -332,11 +332,28 @@ jobs:
 
       - name: Build Android APK
         working-directory: android
+        shell: bash
         run: |
-          flutter build apk --release \
+          # 复用测试时解析的依赖，签名文件就位后不再重复运行 pub get。
+          # Bash 的 pipefail 会保留构建错误。公开注解只写预设类别，不转发原始日志。
+          set -o pipefail
+          log="$(mktemp "$RUNNER_TEMP/agentspads-apk.XXXXXX")"
+          trap 'rm -f -- "$log"' EXIT
+          if ! flutter build apk --release --no-pub \
             --build-name="$AGENTPAD_VERSION" \
             --build-number="$GITHUB_RUN_NUMBER" \
-            --dart-define=AGENTPAD_VERSION="$AGENTPAD_VERSION"
+            --dart-define=AGENTPAD_VERSION="$AGENTPAD_VERSION" 2>&1 | tee "$log"; then
+            if grep -Eqi 'Could not (GET|HEAD|resolve|download)|timed out|UnknownHostException|Connection reset' "$log"; then
+              echo "::error::Android dependency download or resolution failed"
+            elif grep -Eqi 'validateSigning|signRelease|keystore|Failed to read key' "$log"; then
+              echo "::error::Android release signing failed"
+            elif grep -Eqi 'compile.*Kotlin|incremental caches' "$log"; then
+              echo "::error::Android Kotlin compilation failed"
+            else
+              echo "::error::Android APK build failed. Check the Flutter and Gradle logs."
+            fi
+            exit 1
+          fi
           cp build/app/outputs/flutter-apk/app-release.apk ../agentspads.apk
 
       - name: Remove Android signing files
