@@ -1,7 +1,6 @@
 use std::io::{Read, Write};
-use std::path::Path;
 #[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -297,7 +296,7 @@ fn download_progress_msg(done: u64, total: u64) -> String {
 
 fn download_with_progress(
     url: &str,
-    dest: &Path,
+    file: &mut std::fs::File,
     expected_sha256: &str,
     on_progress: &dyn Fn(u64, u64),
 ) -> Result<(), String> {
@@ -312,8 +311,6 @@ fn download_with_progress(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let mut reader = response.into_reader();
-    let mut file = std::fs::File::create(dest)
-        .map_err(|e| format!("创建更新文件失败（目录可能无写入权限）: {e}"))?;
     let mut buf = [0u8; 65536];
     let mut done: u64 = 0;
     let mut hasher = Sha256::new();
@@ -330,16 +327,11 @@ fn download_with_progress(
         done += n as u64;
         on_progress(done, total);
     }
-    file.sync_all()
-        .map_err(|e| format!("保存更新文件失败: {e}"))?;
-    drop(file);
     if total > 0 && done != total {
-        let _ = std::fs::remove_file(dest);
         return Err(format!("下载不完整（{done}/{total} 字节）"));
     }
     let actual_sha256 = format!("{:x}", hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        let _ = std::fs::remove_file(dest);
         return Err(format!(
             "更新文件校验失败（期望 {expected_sha256}，实际 {actual_sha256}）"
         ));
@@ -351,7 +343,7 @@ fn download_with_progress(
 pub(crate) fn download_managed_release(
     version: &str,
     sha256: &str,
-    destination: &Path,
+    destination: &mut std::fs::File,
     progress: &dyn Fn(u64, u64),
 ) -> Result<(), String> {
     if parse_version(version).is_none() || !valid_sha256(sha256) {
@@ -390,7 +382,13 @@ fn perform_update(info: &UpdateInfo, status: &Arc<Mutex<UpdateStatus>>) -> Resul
         *status.lock().unwrap() = UpdateStatus::Updating(download_progress_msg(done, total));
     };
     let zip_path = tmp_dir.join("agentpad.zip");
-    download_with_progress(&info.download_url, &zip_path, &info.sha256, &report)?;
+    {
+        let mut zip =
+            std::fs::File::create_new(&zip_path).map_err(|e| format!("创建更新文件失败: {e}"))?;
+        download_with_progress(&info.download_url, &mut zip, &info.sha256, &report)?;
+        zip.sync_all()
+            .map_err(|e| format!("保存更新文件失败: {e}"))?;
+    }
 
     *status.lock().unwrap() = UpdateStatus::Updating("正在解压更新...".into());
     let unzip_ok = Command::new("unzip")

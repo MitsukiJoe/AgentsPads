@@ -59,12 +59,18 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Test desktop application
-        run: cargo test --manifest-path desktop/Cargo.toml -p agentpad
+        run: cargo test --manifest-path desktop/Cargo.toml --workspace --locked
+
+      - name: Test installer preferences and firewall policy
+        shell: powershell
+        run: |
+          ./desktop/installer/test-install-location.ps1
+          ./desktop/installer/test-firewall.ps1
 
       - name: Build Windows executable
         shell: pwsh
         run: |
-          cargo build --manifest-path desktop/Cargo.toml -p agentpad --release --target x86_64-pc-windows-msvc
+          cargo build --manifest-path desktop/Cargo.toml -p agentpad --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item desktop\target\x86_64-pc-windows-msvc\release\agentpad.exe agentspads-windows-x64.exe
 
@@ -106,6 +112,16 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: ./desktop/installer/sign-windows-artifact.ps1 -Path agentspads-windows-x64-setup.exe
 
+      - name: Verify Windows package versions
+        shell: pwsh
+        run: |
+          $app = (Get-Item -LiteralPath agentspads-windows-x64.exe).VersionInfo
+          $setup = (Get-Item -LiteralPath agentspads-windows-x64-setup.exe).VersionInfo
+          if ($app.ProductVersion -ne $env:AGENTPAD_VERSION -or
+              "$($setup.FileMajorPart).$($setup.FileMinorPart).$($setup.FileBuildPart)" -ne $env:AGENTPAD_VERSION) {
+            throw 'Windows program and installer versions must match the release.'
+          }
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
         with:
@@ -134,12 +150,12 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Test desktop application
-        run: cargo test --manifest-path desktop/Cargo.toml -p agentpad
+        run: cargo test --manifest-path desktop/Cargo.toml --workspace --locked
 
       - name: Build macOS application
         shell: bash
         run: |
-          cargo build --manifest-path desktop/Cargo.toml -p agentpad --release --target aarch64-apple-darwin
+          cargo build --manifest-path desktop/Cargo.toml -p agentpad --locked --release --target aarch64-apple-darwin
           app="desktop/target/aarch64-apple-darwin/release/AgentsPads.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp desktop/macos/Info.plist "$app/Contents/Info.plist"
@@ -200,6 +216,7 @@ jobs:
             codesign --force --deep --sign - --identifier app.agentspads "$app"
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
+          lipo "$app/Contents/MacOS/agentpad" -verify_arch arm64
           ditto -c -k --sequesterRsrc --keepParent "$app" agentspads-macos-arm64.zip
           hdiutil create -volname "AgentsPads" -srcfolder "$app" -ov -format UDZO agentspads-macos-arm64.dmg
           if [ "$DEVELOPER_ID" = "true" ]; then
@@ -298,8 +315,8 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "Android signing secrets not configured; using debug key"
-            exit 0
+            echo "::error::Missing Android release signing configuration"
+            exit 1
           fi
           umask 077
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/android/app/agentpad-release.jks
@@ -323,6 +340,14 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: rm -f android/android/app/agentpad-release.jks android/android/key.properties
+
+      - name: Run Android native tests
+        working-directory: android/android
+        shell: bash
+        run: bash ./gradlew --no-daemon :app:testDebugUnitTest
+
+      - name: Verify Android release signer and package
+        run: python3 .github/scripts/verify-release.py android
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v7
@@ -402,7 +427,12 @@ jobs:
                 android: {name: "agentspads.apk", url: $android_url, sha256: $android_sha}
               }
             }' > agentspads-update.json
-          jq -e '.schema == 1 and (.version | length > 0) and (.assets.windows.sha256 | length == 64) and (.assets.macos.sha256 | length == 64) and (.assets.android.sha256 | length == 64)' agentspads-update.json >/dev/null
+
+      - name: Verify update targets against downloaded artifacts
+        env:
+          RELEASE_TAG: ${{ needs.prepare-version.outputs.tag }}
+          AGENTPAD_VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: python3 .github/scripts/verify-release.py manifest
 
       - name: Create tag and GitHub Release
         uses: softprops/action-gh-release@v2

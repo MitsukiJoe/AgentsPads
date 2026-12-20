@@ -2,15 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, QueryDosDeviceW};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegGetKeySecurity, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_READ, KEY_WOW64_64KEY, RRF_NOEXPAND, RRF_RT_REG_SZ, RRF_ZEROONFAILURE,
+    RegCloseKey, RegGetKeySecurity, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_SAM_FLAGS, REG_SZ,
+    RRF_NOEXPAND, RRF_RT_REG_SZ, RRF_ZEROONFAILURE,
 };
 
 const REGISTRATION_KEY: &str =
@@ -27,13 +28,18 @@ impl Drop for RegistryKey {
 }
 
 pub fn registered_directory() -> Result<PathBuf, String> {
+    let key = registration_key(KEY_READ)?;
+    parse_directory(&registration_text(&key, w!("InstallLocation"))?)
+}
+
+fn registration_key(access: REG_SAM_FLAGS) -> Result<RegistryKey, String> {
     let mut raw = HKEY::default();
     unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             &HSTRING::from(REGISTRATION_KEY),
             None,
-            KEY_READ | KEY_WOW64_64KEY,
+            access | KEY_WOW64_64KEY,
             &mut raw,
         )
     }
@@ -62,13 +68,17 @@ pub fn registered_directory() -> Result<PathBuf, String> {
     ))
     .map_err(|_| "安装位置记录的权限不安全，请使用安装包修复")?;
 
+    Ok(key)
+}
+
+fn registration_text(key: &RegistryKey, name: PCWSTR) -> Result<String, String> {
     let mut buffer = [0u16; 1024];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     unsafe {
         RegGetValueW(
             key.0,
             None,
-            w!("InstallLocation"),
+            name,
             RRF_NOEXPAND | RRF_RT_REG_SZ | RRF_ZEROONFAILURE,
             None,
             Some(buffer.as_mut_ptr().cast()),
@@ -81,8 +91,45 @@ pub fn registered_directory() -> Result<PathBuf, String> {
     if !bytes.is_multiple_of(2) || units < 2 || units > buffer.len() || buffer[units - 1] != 0 {
         return Err("安装位置记录无效，请使用安装包修复".into());
     }
-    let text = String::from_utf16(&buffer[..units - 1]).map_err(|_| "安装路径编码无效")?;
-    parse_directory(&text)
+    String::from_utf16(&buffer[..units - 1]).map_err(|_| "安装登记内容编码无效".into())
+}
+
+fn updated_caption(name: &str, previous: &str, next: &str) -> Option<String> {
+    let prefix = name.strip_suffix(previous)?;
+    let suffix = prefix.strip_prefix("AgentsPads")?;
+    (previous != next && matches!(suffix, " 版本 " | " version "))
+        .then(|| format!("{prefix}{next}"))
+}
+
+/// 更新器只改“已安装的应用”中的显示信息。复用安装登记的权限检查，并在同一
+/// 句柄上核对正式路径，不创建新键，不修改卸载命令、启动方式或安装位置。
+pub(super) fn sync_display_version(executable: &Path, version: &str) -> Result<(), String> {
+    let key = registration_key(KEY_READ | KEY_SET_VALUE)?;
+    let dir = parse_directory(&registration_text(&key, w!("InstallLocation"))?)?;
+    if dir.join("agentspads.exe") != executable {
+        return Err("安装目录与已更新的程序不一致".into());
+    }
+    let current = registration_text(&key, w!("DisplayVersion"))?;
+    if current == version {
+        return Ok(());
+    }
+    let set = |name: PCWSTR, text: &str| {
+        let data: Vec<u8> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        unsafe { RegSetValueExW(key.0, name, None, REG_SZ, Some(&data)) }
+            .ok()
+            .map_err(|_| "未能同步 Windows 应用列表的显示版本".to_string())
+    };
+    // Inno Setup 默认把版本也写进名称。其他命名格式保持原样。
+    if let Ok(name) = registration_text(&key, w!("DisplayName")) {
+        if let Some(caption) = updated_caption(&name, &current, version) {
+            set(w!("DisplayName"), &caption)?;
+        }
+    }
+    set(w!("DisplayVersion"), version)
 }
 
 fn parse_directory(text: &str) -> Result<PathBuf, String> {
@@ -161,6 +208,33 @@ fn is_direct_volume(device: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_apps_caption_only_replaces_the_installers_trailing_version() {
+        for prefix in ["AgentsPads 版本 ", "AgentsPads version "] {
+            assert_eq!(
+                updated_caption(&format!("{prefix}0.2.8"), "0.2.8", "0.2.9"),
+                Some(format!("{prefix}0.2.9"))
+            );
+            assert_eq!(
+                updated_caption(&format!("{prefix}0.2.9"), "0.2.9", "0.2.8"),
+                Some(format!("{prefix}0.2.8"))
+            );
+        }
+        for name in [
+            "AgentsPads",
+            "自定义 版本 0.2.8",
+            "AgentsPads 版本 0.2.8 定制",
+            "AgentsPads 0.2.8",
+            "AgentsPads 版本 0.2.6",
+        ] {
+            assert_eq!(updated_caption(name, "0.2.8", "0.2.9"), None);
+        }
+        assert_eq!(
+            updated_caption("AgentsPads 版本 0.2.9", "0.2.9", "0.2.9"),
+            None
+        );
+    }
 
     #[test]
     fn preserves_registered_non_system_and_unicode_locations() {

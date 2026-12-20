@@ -42,12 +42,17 @@ pub(crate) fn decode(bytes: Option<&[u8]>, channel: &str) -> Mode {
 }
 
 pub(crate) fn save_at(path: &Path, mode: Mode, channel: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let bytes = serde_json::to_vec(&Preference {
         schema: 1,
         channel: channel.into(),
         mode,
     })?;
+    save_bytes(path, &bytes)
+}
+
+pub(crate) fn save_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // 写入临时文件后一次替换，防止开关切换中断导致用户已有偏好丢失。
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -57,7 +62,7 @@ pub(crate) fn save_at(path: &Path, mode: Mode, channel: &str) -> std::io::Result
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         #[cfg(windows)]

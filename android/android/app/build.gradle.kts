@@ -59,11 +59,7 @@ android {
             manifestPlaceholders["appLabel"] = "AgentsPads Profile"
         }
         release {
-            signingConfig = if (keystorePropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -76,6 +72,14 @@ android {
                 "**/x86_64/**",
             )
         }
+    }
+}
+
+// Fail only when building the release variant. Debug builds and native unit
+// tests must work on a developer machine without production credentials.
+if (!keystorePropertiesFile.exists()) {
+    tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+        doFirst { throw GradleException("Android release signing requires android/key.properties") }
     }
 }
 

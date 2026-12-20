@@ -1086,8 +1086,8 @@ pub fn run_tracked() -> Result<RunningLaunch, String> {
     })
 }
 
-pub fn login_startup_mode() -> Option<bool> {
-    let sid = current_user_sid().ok()?;
+pub fn login_startup_mode() -> Result<Option<bool>, String> {
+    let sid = current_user_sid()?;
     with_folder(|folder| {
         let Some(task) = task(folder, &Kind::Autostart.name(&sid))? else {
             return Ok(None);
@@ -1102,8 +1102,38 @@ pub fn login_startup_mode() -> Option<bool> {
         }
         Ok(Some(elevated))
     })
-    .ok()
-    .flatten()
+}
+
+/// 兼容既有任务，不修改管理员授权、启动参数或登录触发器。
+/// 只对登录任务的当前实例核对 PID。判断失败时让窗口正常显示。
+pub fn current_admin_login() -> bool {
+    let Ok(sid) = current_user_sid() else {
+        return false;
+    };
+    with_folder(|folder| {
+        let Some(login) = task(folder, &Kind::Autostart.name(&sid))? else {
+            return Ok(false);
+        };
+        validate_task(&login, &sid, Kind::Autostart, true)?;
+        unsafe {
+            let instances = login
+                .GetInstances(0)
+                .map_err(|e| error("无法查询登录实例", e))?;
+            let count = instances
+                .Count()
+                .map_err(|e| error("无法查询登录实例数量", e))?;
+            for i in 1..=count {
+                let pid = instances
+                    .get_Item(&VARIANT::from(i))
+                    .and_then(|item| item.EnginePID());
+                if pid.is_ok_and(|pid| pid == std::process::id()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
+    .unwrap_or(false)
 }
 
 pub fn set_login_startup(enabled: bool, elevated: bool) -> Result<(), String> {
@@ -1127,7 +1157,11 @@ pub fn set_login_startup(enabled: bool, elevated: bool) -> Result<(), String> {
             }
         }
         ensure_registered(folder, &sid, Kind::Autostart, elevated)
-    })
+    })?;
+    if login_startup_mode()? != enabled.then_some(elevated) {
+        return Err("登录启动任务与选择的权限不一致，请重新检查设置".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

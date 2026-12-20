@@ -1,4 +1,3 @@
-#[cfg(any(not(windows), test))]
 use std::path::{Path, PathBuf};
 
 #[cfg(not(windows))]
@@ -20,14 +19,182 @@ pub fn apply() {
 #[cfg(windows)]
 pub fn apply() {}
 
-pub fn enabled() -> bool {
+#[cfg(all(windows, test))]
+#[test]
+fn login_permissions_are_independent_and_read_errors_are_not_off() {
+    assert_eq!(State::from_query(Ok(None)), State::Off);
+    assert_eq!(State::from_query(Ok(Some(false))), State::Normal);
+    assert_eq!(State::from_query(Ok(Some(true))), State::Admin);
+    assert_eq!(
+        State::from_query(Err("任务读取失败".into())),
+        State::Unknown
+    );
+    assert!(State::Admin.offer_normal_login(false));
+    assert!(!State::Admin.offer_normal_login(true));
+    for state in [
+        State::Unavailable,
+        State::Unknown,
+        State::Off,
+        State::Normal,
+    ] {
+        assert!(!state.offer_normal_login(false));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Unavailable,
+    Off,
+    Normal,
+    #[cfg(windows)]
+    Admin,
+    #[cfg(windows)]
+    Unknown,
+}
+
+impl State {
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::Normal => true,
+            #[cfg(windows)]
+            Self::Admin => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_query(mode: Result<Option<bool>, String>) -> Self {
+        match mode {
+            Ok(None) => Self::Off,
+            Ok(Some(false)) => Self::Normal,
+            Ok(Some(true)) => Self::Admin,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn offer_normal_login(self, target_admin: bool) -> bool {
+        !target_admin && self == Self::Admin
+    }
+
+    pub fn description(self) -> &'static str {
+        #[cfg(windows)]
+        match self {
+            Self::Off => "开启后，登录时将使用当前权限启动",
+            Self::Normal => "登录时以普通权限启动",
+            Self::Admin => "登录时以管理员权限启动",
+            Self::Unknown => "无法读取登录启动权限",
+            Self::Unavailable => "仅安装版支持开机启动",
+        }
+        #[cfg(not(windows))]
+        {
+            "登录系统时自动启动 AgentsPads"
+        }
+    }
+}
+
+fn tray_path() -> PathBuf {
+    // 手动权限和登录权限可以不同，这个选择始终跟随当前登录用户。
+    crate::identity::fixed_user_data_dir().join("start-in-tray.txt")
+}
+
+fn read_tray_at(path: &Path) -> bool {
+    // 只有第一次使用才默认收起。文件损坏、被重定向或读不到时显示主窗口。
+    match std::fs::symlink_metadata(path) {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if !meta.is_file() || meta.len() > 5 => return false,
+        _ => {}
+    }
     #[cfg(windows)]
     {
-        crate::managed_tasks::login_startup_mode().is_some()
+        crate::elevation::read_small(path, 5).as_deref() == Some(b"true")
     }
     #[cfg(not(windows))]
     {
-        read_preference(&preference_path())
+        std::fs::read(path).is_ok_and(|bytes| bytes == b"true")
+    }
+}
+
+fn save_tray_at(path: &Path, enabled: bool) -> std::io::Result<()> {
+    let value = if enabled { "true" } else { "false" };
+    #[cfg(windows)]
+    {
+        crate::launch_mode::save_bytes(path, value.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        sync_entry(path, value, true)
+    }
+}
+
+pub fn tray_preference() -> bool {
+    read_tray_at(&tray_path())
+}
+
+pub fn set_tray_preference(enabled: bool) -> Result<(), String> {
+    if !state().enabled() {
+        return Err("请先开启开机启动".into());
+    }
+    #[cfg(windows)]
+    {
+        crate::elevation::remember_tray_preference(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        save_tray_at(&tray_path(), enabled).map_err(|_| "未能保存启动时的窗口设置".to_owned())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn write_tray_preference(enabled: bool) -> Result<(), String> {
+    let path = tray_path();
+    crate::elevation::validate_preference_path(&path)?;
+    save_tray_at(&path, enabled).map_err(|_| "未能保存启动时的窗口设置".to_owned())
+}
+
+#[cfg(windows)]
+fn is_login(mode: State, args: &[&str], admin_login: impl FnOnce() -> bool) -> bool {
+    match (mode, args) {
+        (State::Normal, ["--login-startup"]) => true,
+        // 已授权的两种管理员启动都用 --elevated。仅登录任务的实际进程可以隐藏。
+        (State::Admin, ["--elevated"]) => admin_login(),
+        _ => false,
+    }
+}
+
+pub fn login_launch() -> bool {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [arg] = args.as_slice() else { return false };
+    #[cfg(windows)]
+    {
+        matches!(arg.as_str(), "--login-startup" | "--elevated")
+            && is_login(state(), &[arg], crate::managed_tasks::current_admin_login)
+    }
+    #[cfg(not(windows))]
+    {
+        arg == "--login-startup" && state().enabled()
+    }
+}
+
+pub fn hide_on_login(login: bool, preference: bool, tray_available: bool) -> bool {
+    login && preference && tray_available
+}
+
+pub fn state() -> State {
+    if !available() {
+        return State::Unavailable;
+    }
+    #[cfg(windows)]
+    {
+        State::from_query(crate::managed_tasks::login_startup_mode())
+    }
+    #[cfg(not(windows))]
+    {
+        if read_preference(&preference_path()) {
+            State::Normal
+        } else {
+            State::Off
+        }
     }
 }
 
@@ -169,12 +336,17 @@ fn macos_plist(app: &Path) -> String {
     <string>/usr/bin/open</string>
     <string>-g</string>
     <string>{}</string>
+    <string>--args</string>
+    <string>--login-startup</string>
   </array>
   <key>RunAtLoad</key><true/>
 </dict>
 </plist>
 "#,
-        app.display()
+        app.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     )
 }
 
@@ -200,6 +372,73 @@ mod tests {
         std::fs::write(&path, "true").unwrap();
         assert!(read_preference(&path));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tray_preference_defaults_on_and_round_trips_without_touching_autostart() {
+        let dir = temp_path("tray");
+        let file = dir.join("start-in-tray.txt");
+        let enabled = dir.join("autostart.txt");
+        assert!(read_tray_at(&file));
+        save_tray_at(&file, false).unwrap();
+        assert!(!read_tray_at(&file));
+        assert!(!enabled.exists());
+        std::fs::write(&enabled, "true").unwrap();
+        save_tray_at(&file, true).unwrap();
+        assert!(read_tray_at(&file));
+        assert!(read_preference(&enabled));
+        std::fs::write(&file, "invalid").unwrap();
+        assert!(!read_tray_at(&file));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&enabled).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn tray_only_hides_a_login_launch_when_both_options_and_tray_are_available() {
+        for startup in [true, false] {
+            for tray in [true, false] {
+                for icon in [true, false] {
+                    assert_eq!(hide_on_login(startup, tray, icon), startup && tray && icon);
+                }
+            }
+        }
+        assert!(State::Normal.enabled());
+        assert!(!State::Off.enabled());
+        assert!(!State::Unavailable.enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_respects_legacy_admin_login_without_hiding_manual_launch_or_handoff() {
+        let check = |mode, args: &[&str], matched| is_login(mode, args, || matched);
+        for mode in [
+            State::Admin,
+            State::Normal,
+            State::Off,
+            State::Unknown,
+            State::Unavailable,
+        ] {
+            for args in [
+                &[][..],
+                &["--launch-admin"],
+                &["--ready-challenge", "nonce"],
+                &["--ready-challenge", "nonce", "--elevated"],
+                &["--elevated", "--ready-challenge", "nonce"],
+                &["--login-startup", "extra"],
+            ] {
+                assert!(!check(mode, args, true));
+            }
+            assert!(!check(mode, &["--elevated"], false));
+            assert_eq!(check(mode, &["--elevated"], true), mode == State::Admin);
+            assert_eq!(
+                check(mode, &["--login-startup"], true),
+                mode == State::Normal
+            );
+        }
+        assert!(!is_login(State::Admin, &[], || panic!(
+            "manual launch must not query running tasks"
+        )));
     }
 
     #[test]
@@ -230,5 +469,9 @@ mod tests {
         assert!(body.contains("<string>/usr/bin/open</string>"));
         assert!(body.contains("<string>-g</string>"));
         assert!(body.contains("<string>/Applications/AgentsPads.app</string>"));
+        assert!(body.contains("<string>--args</string>"));
+        assert!(body.contains("<string>--login-startup</string>"));
+        let escaped = macos_plist(Path::new("/A & B/<test>.app"));
+        assert!(escaped.contains("<string>/A &amp; B/&lt;test&gt;.app</string>"));
     }
 }

@@ -84,7 +84,6 @@ const RESET_ARM: Duration = Duration::from_secs(4);
 struct Watched {
     nics: Vec<Nic>,
     ax_ok: bool,
-    fw_ok: bool,
     code: Option<String>,
     paused: bool,
     update: crate::updater::UpdateStatus,
@@ -95,7 +94,6 @@ impl Watched {
         Self {
             nics: net::list_nics(),
             ax_ok: agentpad_input::accessibility_trusted(),
-            fw_ok: crate::elevation::firewall_ready(),
             code: state.pairing.lock().unwrap().code().map(str::to_string),
             paused: state.paused.load(std::sync::atomic::Ordering::SeqCst),
             update: updater.status.lock().unwrap().clone(),
@@ -221,9 +219,8 @@ pub struct PairingApp {
     quit: bool,
     hidden: bool,
     ax_ok: bool,
-    fw_ok: bool,
     #[cfg(windows)]
-    fw_error: Option<String>,
+    firewall: crate::firewall::Monitor,
     copied_at: Option<Instant>,
     id_copied_at: Option<Instant>,
     reset_armed_at: Option<Instant>,
@@ -236,7 +233,12 @@ pub struct PairingApp {
     /// Pending admin-mode switch (target state) awaiting the user's confirmation.
     #[cfg(windows)]
     admin_confirm: Option<bool>,
-    autostart_enabled: bool,
+    #[cfg(windows)]
+    normal_login: bool,
+    autostart: crate::autostart::State,
+    start_in_tray: bool,
+    hide_on_first_frame: bool,
+    tray_save_failed: bool,
     updater: Arc<crate::updater::Updater>,
 }
 
@@ -250,7 +252,12 @@ fn exit_with_probe(code: i32, _source: &'static str) -> ! {
 }
 
 impl PairingApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, state: Arc<AppState>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: Arc<AppState>,
+        login: bool,
+        start_in_tray: bool,
+    ) -> Self {
         install_fonts(&cc.egui_ctx);
         let theme = theme_from_str(&crate::identity::load_theme());
         cc.egui_ctx.set_theme(theme);
@@ -364,7 +371,6 @@ impl PairingApp {
         let nics = first.nics.clone();
         let selected_ip = net::default_ip(&nics).unwrap_or_default();
         let ax_ok = first.ax_ok;
-        let fw_ok = first.fw_ok;
         let watched = Arc::new(Mutex::new(first));
         spawn_watcher(
             cc.egui_ctx.clone(),
@@ -373,6 +379,9 @@ impl PairingApp {
             watched.clone(),
         );
 
+        // 托盘图标创建失败时保留可见窗口，避免用户失去进入应用的途径。
+        let hide_on_first_frame =
+            crate::autostart::hide_on_login(login, start_in_tray, tray.is_some());
         Self {
             state,
             nics,
@@ -403,9 +412,8 @@ impl PairingApp {
             quit: false,
             hidden: false,
             ax_ok,
-            fw_ok,
             #[cfg(windows)]
-            fw_error: None,
+            firewall: crate::firewall::Monitor::new(),
             copied_at: None,
             id_copied_at: None,
             reset_armed_at: None,
@@ -417,7 +425,12 @@ impl PairingApp {
             admin_locked: crate::elevation::desktop_always_elevated(),
             #[cfg(windows)]
             admin_confirm: None,
-            autostart_enabled: crate::autostart::enabled(),
+            #[cfg(windows)]
+            normal_login: false,
+            autostart: crate::autostart::state(),
+            start_in_tray,
+            hide_on_first_frame,
+            tray_save_failed: false,
             updater,
         }
     }
@@ -456,6 +469,8 @@ impl PairingApp {
             self.selected_ip = net::default_ip(&nics).unwrap_or_default();
         }
         self.nics = nics;
+        #[cfg(windows)]
+        self.firewall.invalidate();
     }
 
     fn payload(&self) -> QrPayload {
@@ -508,6 +523,11 @@ impl PairingApp {
         #[cfg(windows)]
         reveal_pairing_window(&self.hwnd);
         self.hidden = false;
+        #[cfg(windows)]
+        self.firewall.invalidate();
+        if self.page == Page::Settings {
+            self.autostart = crate::autostart::state();
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -601,13 +621,9 @@ impl PairingApp {
             .lock()
             .unwrap()
             .set_window_open(!self.hidden);
-        let (nics, ax, fw) = {
+        let (nics, ax) = {
             let w = self.watched.lock().unwrap();
-            (
-                (w.nics != self.nics).then(|| w.nics.clone()),
-                w.ax_ok,
-                w.fw_ok,
-            )
+            ((w.nics != self.nics).then(|| w.nics.clone()), w.ax_ok)
         };
         if let Some(nics) = nics {
             self.apply_nics(nics);
@@ -615,11 +631,12 @@ impl PairingApp {
         ctx.set_theme(self.theme);
         apply_app_style(ctx);
         self.poll_ax(ax);
-        self.fw_ok = fw;
         #[cfg(windows)]
-        if fw {
-            self.fw_error = None;
-        }
+        self.firewall.poll(
+            ctx,
+            !self.hidden && self.page == Page::Pair,
+            &self.selected_ip,
+        );
     }
 
     fn poll_ax(&mut self, ax: bool) {
@@ -651,6 +668,10 @@ impl eframe::App for PairingApp {
         }
         #[cfg(not(windows))]
         let _ = frame;
+        // 只处理本次登录的第一帧，手动唤回和后续权限交接都保持可见。
+        if std::mem::take(&mut self.hide_on_first_frame) {
+            self.hide_window(ctx);
+        }
         self.tick(ctx);
     }
 
@@ -668,7 +689,10 @@ impl eframe::App for PairingApp {
         let notice = permission_notice(
             crate::autostart::running_from_app_bundle(),
             self.ax_ok,
-            self.fw_ok,
+            #[cfg(windows)]
+            !self.firewall.needs_attention(),
+            #[cfg(not(windows))]
+            true,
         );
 
         let mut content_h = 0.0;
@@ -821,6 +845,13 @@ impl PairingApp {
                 },
             );
             if resp.clicked() {
+                if page == Page::Settings {
+                    self.autostart = crate::autostart::state();
+                }
+                #[cfg(windows)]
+                if page == Page::Pair {
+                    self.firewall.invalidate();
+                }
                 self.page = page;
             }
         }
@@ -918,10 +949,10 @@ impl PairingApp {
                 "需要辅助功能权限",
                 "用于从手机发送按键并控制指针。若更新后列表里已有 AgentPad 或 AgentsPads 但授权无效，请先删除旧项，再点击下方按钮为当前版本重新授权。",
             ),
-            PermissionNotice::FirewallBlocked => (
-                "Windows 防火墙正在拦截连接",
-                "当前防火墙规则阻止了 TCP 9618 入站连接，手机将无法连上电脑。点击下方按钮清理拦截规则并放行端口。",
-            ),
+            #[cfg(windows)]
+            PermissionNotice::Firewall => self.firewall.state.unwrap_or(crate::firewall::State::Unknown).notice(),
+            #[cfg(not(windows))]
+            PermissionNotice::Firewall => return,
         };
         egui::Frame::new()
             .fill(p.warn.gamma_multiply(0.12))
@@ -968,40 +999,42 @@ impl PairingApp {
                     {
                         agentpad_input::open_accessibility_settings();
                     }
-                } else if notice == PermissionNotice::FirewallBlocked {
+                } else if notice == PermissionNotice::Firewall {
                     #[cfg(windows)]
-                    {
-                        ui.add_space(2.0);
-                        let (row, _) =
-                            ui.allocate_exact_size(Vec2::new(inner_w, 32.0), egui::Sense::hover());
-                        let a = egui::Rect::from_min_size(row.min, Vec2::new(96.0, 32.0));
-                        if pill_button(
-                            ui,
-                            a,
-                            "fw-repair",
-                            "一键放行",
-                            p.on_accent,
-                            Some(p.accent),
-                            p,
-                        )
-                        .clicked()
-                        {
-                            match crate::elevation::repair_firewall() {
-                                Ok(()) => self.fw_error = None,
-                                Err(reason) => self.fw_error = Some(reason),
-                            }
-                            self.fw_ok = crate::elevation::firewall_ready();
-                        }
-                        if let Some(err) = &self.fw_error {
-                            ui.label(
-                                egui::RichText::new(format!("放行未完成：{err}"))
-                                    .size(12.0)
-                                    .color(p.warn),
-                            );
-                        }
-                    }
+                    self.firewall_controls(ui, p);
                 }
             });
+    }
+
+    #[cfg(windows)]
+    fn firewall_controls(&mut self, ui: &mut egui::Ui, p: Pal) {
+        use crate::firewall::{Action, State};
+        if self.firewall.busy() {
+            ui.label(small("正在检查防火墙…", p.muted));
+            return;
+        }
+        let state = self.firewall.state.unwrap_or(State::Unknown);
+        ui.horizontal(|ui| {
+            let repair = match state {
+                State::Missing | State::Disabled => Some(("允许专用局域网", Action::Repair)),
+                State::Legacy => Some(("仅允许专用局域网", Action::Restrict)),
+                _ => None,
+            };
+            if let Some((label, action)) = repair {
+                if ui.button(label).clicked() {
+                    self.firewall.start(ui.ctx(), &self.selected_ip, action);
+                }
+            }
+            if state == State::Legacy && ui.button("保留现状").clicked() {
+                self.firewall.keep_legacy();
+            }
+            if ui.button("重新检查").clicked() {
+                self.firewall.check_again();
+            }
+        });
+        if let Some(err) = &self.firewall.error {
+            ui.label(small(err, p.warn));
+        }
     }
 
     fn pair_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, body: egui::Rect, p: Pal) {
@@ -1107,10 +1140,35 @@ impl PairingApp {
         }
     }
 
-    fn paint_nic_title(&self, ui: &mut egui::Ui, row: egui::Rect, p: Pal) {
+    fn paint_nic_title(&mut self, ui: &mut egui::Ui, row: egui::Rect, p: Pal) {
         let kind =
             ui.painter()
                 .layout_no_wrap("网卡".into(), egui::FontId::proportional(13.0), p.text);
+        #[cfg(windows)]
+        {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(row.right() - 162.0, row.center().y - 10.0),
+                Vec2::new(84.0, 20.0),
+            );
+            let label = if self.firewall.busy() {
+                "检查中…"
+            } else {
+                "检查防火墙"
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(12.0),
+                p.accent,
+            );
+            let response = ui.interact(rect, ui.id().with("check-firewall"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("专用网络默认仅允许本地子网。热点、Tailscale 或跨网段连接可在高级防火墙中仅允许手机 IP 访问此程序的 TCP 9618。");
+            if response.clicked() && !self.firewall.busy() {
+                self.firewall.check_again();
+            }
+        }
         let hint = ui.painter().layout_no_wrap(
             "二维码与地址使用选中的网卡".into(),
             egui::FontId::proportional(12.0),
@@ -1215,6 +1273,8 @@ impl PairingApp {
         }
         if let Some(ip) = pick {
             self.selected_ip = ip;
+            #[cfg(windows)]
+            self.firewall.invalidate();
         }
     }
 
@@ -1229,6 +1289,55 @@ impl PairingApp {
         paint_panel(ui, right, p);
         self.general_card(ui, left, p);
         self.diag_card(ui, right, p);
+    }
+
+    fn autostart_control(&mut self, ui: &mut egui::Ui, p: Pal) {
+        use crate::autostart;
+        #[cfg(windows)]
+        if self.autostart == autostart::State::Unknown {
+            ui.horizontal(|ui| {
+                ui.label("开机启动 · 无法读取权限");
+                if ui.button("重新读取").clicked() {
+                    self.autostart = autostart::state();
+                }
+            });
+            return;
+        }
+        let mut on = self.autostart.enabled();
+        let description = self.autostart.description();
+        #[cfg(windows)]
+        let description = if on && self.admin_locked {
+            "登录时以管理员权限启动（系统默认）"
+        } else {
+            description
+        };
+        if switch_block(ui, "开机启动", description, None, "autostart", &mut on, p) {
+            if let Err(_reason) = autostart::set_enabled(on) {
+                crate::logutil::write("autostart setting failed");
+                #[cfg(windows)]
+                crate::elevation::note_handoff_failure(format!("开机启动设置未确认：{_reason}"));
+            }
+            self.autostart = autostart::state();
+            self.tray_save_failed = false;
+        }
+        if self.autostart.enabled() {
+            ui.add_space(8.0);
+            let label = if cfg!(target_os = "macos") {
+                "启动时隐藏到菜单栏"
+            } else {
+                "启动时最小化到托盘"
+            };
+            if ui.checkbox(&mut self.start_in_tray, label).changed() {
+                self.tray_save_failed = autostart::set_tray_preference(self.start_in_tray).is_err();
+                if self.tray_save_failed {
+                    self.start_in_tray = autostart::tray_preference();
+                    crate::logutil::write("tray startup preference save failed");
+                }
+            }
+            if self.tray_save_failed {
+                ui.colored_label(ui.visuals().error_fg_color, "设置未保存，请重试");
+            }
+        }
     }
 
     fn general_card(&mut self, ui: &mut egui::Ui, card: egui::Rect, p: Pal) {
@@ -1261,32 +1370,8 @@ impl PairingApp {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 kicker(ui, "常规", p);
                 ui.add_space(14.0);
-                if crate::autostart::available() {
-                    let mut on = self.autostart_enabled;
-                    if switch_block(
-                        ui,
-                        "开机启动",
-                        if cfg!(windows) {
-                            "登录时启动同一程序，保留开启时的权限"
-                        } else {
-                            "登录系统后在托盘后台运行"
-                        },
-                        None,
-                        "autostart",
-                        &mut on,
-                        p,
-                    ) {
-                        match crate::autostart::set_enabled(on) {
-                            Ok(()) => self.autostart_enabled = on,
-                            Err(_reason) => {
-                                crate::logutil::write("autostart setting failed");
-                                #[cfg(windows)]
-                                crate::elevation::note_handoff_failure(format!(
-                                    "开机启动设置未改变：{_reason}"
-                                ));
-                            }
-                        }
-                    }
+                if self.autostart != crate::autostart::State::Unavailable {
+                    self.autostart_control(ui, p);
                 }
                 #[cfg(windows)]
                 {
@@ -1319,6 +1404,8 @@ impl PairingApp {
                             p,
                         ) {
                             // Switching changes the pairing key, so ask first.
+                            self.autostart = crate::autostart::state();
+                            self.normal_login = false;
                             self.admin_confirm = Some(on);
                         }
                     }
@@ -1419,7 +1506,7 @@ impl PairingApp {
             egui::Rect::from_min_max(egui::pos2(right.left(), update.bottom() + 12.0), right.max);
         paint_panel(ui, update, p);
         paint_panel(ui, machine, p);
-        self.paint_update_card(ui, update, p);
+        Self::paint_update_card(&self.updater, ui, update, p);
         self.paint_machine_card(ui, ctx, machine, p);
     }
 
@@ -1541,7 +1628,12 @@ impl PairingApp {
         self.app_icon.as_ref().unwrap().1.clone()
     }
 
-    fn paint_update_card(&mut self, ui: &mut egui::Ui, card: egui::Rect, p: Pal) {
+    fn paint_update_card(
+        updater: &crate::updater::Updater,
+        ui: &mut egui::Ui,
+        card: egui::Rect,
+        p: Pal,
+    ) {
         use crate::updater::UpdateStatus;
         let inner = card.shrink(17.0);
         ui.painter().text(
@@ -1551,7 +1643,7 @@ impl PairingApp {
             egui::FontId::proportional(12.0),
             p.faint,
         );
-        let status = self.updater.status.lock().unwrap().clone();
+        let status = updater.status.lock().unwrap().clone();
         let (dot, headline, sub, action) = update_card_copy(&status, p);
         let btn_w = action
             .as_ref()
@@ -1619,12 +1711,12 @@ impl PairingApp {
             if resp.clicked() {
                 match (kind, &status) {
                     (UpdateAction::Install, UpdateStatus::Available(info)) => {
-                        self.updater.start_update(info);
+                        updater.start_update(info);
                     }
                     (UpdateAction::Install, UpdateStatus::UpdateFailed { info, .. }) => {
-                        self.updater.start_update(info)
+                        updater.start_update(info)
                     }
-                    (UpdateAction::Check, _) => self.updater.check_for_updates(),
+                    (UpdateAction::Check, _) => updater.check_for_updates(),
                     _ => {}
                 }
             }
@@ -1821,6 +1913,16 @@ impl PairingApp {
                 "将用普通权限重启，已有管理员授权保留。\n切换成功后，下次从同一入口仍用普通权限。\n手机请使用普通权限的配对码。",
             )
         };
+        let offer_login = self.autostart.offer_normal_login(on);
+        let body = if offer_login && !self.normal_login {
+            format!("{body}\n下次登录仍将以管理员权限启动。")
+        } else if offer_login {
+            format!("{body}\n下次登录也将以普通权限启动。")
+        } else if !on && self.autostart == crate::autostart::State::Unknown {
+            format!("{body}\n无法读取开机启动权限，将保留原设置。")
+        } else {
+            body.to_owned()
+        };
         let screen = ctx.content_rect();
         let mut choice = None;
         egui::Area::new(egui::Id::new("admin-confirm"))
@@ -1838,12 +1940,20 @@ impl PairingApp {
                     p.text,
                 );
                 let text = ui.painter().layout(
-                    body.into(),
+                    body.clone(),
                     egui::FontId::proportional(13.0),
                     p.muted,
                     w - 2.0 * pad,
                 );
-                let h = pad + head.size().y + 10.0 + text.size().y + 18.0 + 28.0 + pad;
+                let checkbox_height = if offer_login { 30.0 } else { 0.0 };
+                let h = pad
+                    + head.size().y
+                    + 10.0
+                    + text.size().y
+                    + checkbox_height
+                    + 18.0
+                    + 28.0
+                    + pad;
                 let card = egui::Rect::from_center_size(screen.center(), Vec2::new(w, h));
                 ui.painter().add(
                     egui::epaint::Shadow {
@@ -1869,6 +1979,16 @@ impl PairingApp {
                 y += head_h + 10.0;
                 ui.painter().galley(egui::pos2(x, y), text, p.muted);
                 let row_y = card.bottom() - pad - 28.0;
+                if offer_login {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(x, row_y - 38.0),
+                        Vec2::new(w - pad * 2.0, 24.0),
+                    );
+                    ui.put(
+                        rect,
+                        egui::Checkbox::new(&mut self.normal_login, "同时将开机启动改为普通权限"),
+                    );
+                }
                 let ok = egui::Rect::from_min_size(
                     egui::pos2(card.right() - pad - 64.0, row_y),
                     Vec2::new(64.0, 28.0),
@@ -1898,7 +2018,7 @@ impl PairingApp {
 
     #[cfg(windows)]
     fn set_run_as_admin(&mut self, on: bool) {
-        if let Err(reason) = crate::elevation::begin_switch(on) {
+        if let Err(reason) = crate::elevation::begin_switch(on, self.normal_login) {
             crate::elevation::note_handoff_failure(reason);
         }
         self.run_as_admin = crate::elevation::is_elevated();
@@ -2768,7 +2888,7 @@ fn theme_icon_spec(theme: ThemePreference) -> (MaterialIcon, &'static str) {
 enum PermissionNotice {
     DevelopmentLaunch,
     NeedsAccess,
-    FirewallBlocked,
+    Firewall,
 }
 
 const ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/icon_white.png");
@@ -2780,7 +2900,7 @@ fn permission_notice(packaged: bool, ax_ok: bool, fw_ok: bool) -> Option<Permiss
     } else if !ax_ok {
         Some(PermissionNotice::NeedsAccess)
     } else if !fw_ok {
-        Some(PermissionNotice::FirewallBlocked)
+        Some(PermissionNotice::Firewall)
     } else {
         None
     }
@@ -3072,7 +3192,7 @@ mod tests {
         );
         assert_eq!(
             permission_notice(true, true, false),
-            Some(PermissionNotice::FirewallBlocked),
+            Some(PermissionNotice::Firewall),
         );
         assert_eq!(permission_notice(true, true, true), None);
     }
@@ -3206,6 +3326,68 @@ mod tests {
         assert_eq!(nic_counter(&nics, "100.64.0.2"), "第 2 / 2 张");
         assert_eq!(nic_counter(&nics, "10.0.0.1"), "共 2 张");
         assert_eq!(nic_counter(&[], ""), "共 0 张");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_button_routes_to_managed_update_and_refuses_a_loose_copy() {
+        use crate::updater::{UpdateInfo, UpdateStatus, Updater};
+        // 真实绘制“关于”卡片，按下再释放按钮。测试二进制不在安装位置，
+        // 必须在请求授权或下载前拒绝，不能动这台机器上的正式程序。
+        let ctx = egui::Context::default();
+        let updater = Updater::new();
+        let info = UpdateInfo {
+            tag_name: "v0.2.9".into(),
+            version: "0.2.9".into(),
+            body: String::new(),
+            download_url: String::new(),
+            sha256: "d".repeat(64),
+        };
+        *updater.status.lock().unwrap() = UpdateStatus::Available(info.clone());
+        let frame = |events| {
+            let mut id = egui::Id::NULL;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    id = ui.id().with("update-action");
+                    let card =
+                        egui::Rect::from_min_size(egui::pos2(10., 10.), Vec2::new(390., 116.));
+                    PairingApp::paint_update_card(&updater, ui, card, Pal::new(true));
+                },
+            );
+            output.textures_delta.clear();
+            id
+        };
+        let id = frame(vec![]);
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let UpdateStatus::UpdateFailed {
+                info: selected,
+                message,
+            } = updater.status.lock().unwrap().clone()
+            {
+                assert_eq!(*selected, info);
+                assert!(message.contains("请从已安装的 AgentsPads"), "{message}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("点击更新没有进入已安装程序的检查流程");
     }
 
     #[test]

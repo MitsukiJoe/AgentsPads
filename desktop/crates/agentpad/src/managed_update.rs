@@ -31,6 +31,9 @@ struct Journal {
     target_hash: String,
     previous_hash: String,
     previous_transaction: Option<String>,
+    // 老日志只记录了上一次事务的编号。缺少对应备份的指纹时宁可不清理。
+    #[serde(default)]
+    previous_backup_hash: Option<String>,
     elevated: bool,
     parent_pid: u32,
     parent_created: u64,
@@ -272,13 +275,28 @@ impl Layout {
         journal.phase = Phase::Committed;
         journal.message = format!("已更新至 {}，新版已通过启动检查", journal.version);
         self.save(journal)?;
+        // 到这里新版已经通过就绪检查且新旧文件均已验证，才允许回收上一轮备份。
         if let Some(previous) = &journal.previous_transaction {
-            if previous != &journal.transaction {
-                let _ = std::fs::remove_file(self.backup(previous));
-                let _ = std::fs::remove_file(self.status(previous));
+            if let Some(hash) = &journal.previous_backup_hash {
+                remove_if_verified(&self.backup(previous), hash);
             }
+            self.remove_status(previous);
         }
         Ok(())
+    }
+
+    fn remove_status(&self, id: &str) {
+        let path = self.status(id);
+        if read_json::<Status>(&path).is_ok_and(|s| s.transaction == id && (s.complete || s.failed))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn remove_if_verified(path: &Path, expected: &str) {
+    if require_hash(path, expected).is_ok() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -319,7 +337,11 @@ fn validate_journal(journal: &Journal) -> Result<(), String> {
         || journal
             .previous_transaction
             .as_ref()
-            .is_some_and(|id| !valid_id(id))
+            .is_some_and(|id| !valid_id(id) || id == &journal.transaction)
+        || journal
+            .previous_backup_hash
+            .as_ref()
+            .is_some_and(|hash| !valid_hash(hash) || journal.previous_transaction.is_none())
     {
         Err("更新恢复记录无效；请运行安装包修复，已有程序和备份均未清理".into())
     } else {
@@ -382,24 +404,55 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     serde_json::from_reader(file.take(MAX_RECORD)).map_err(|e| format!("更新状态损坏: {e}"))
 }
 
+// 只清理由本次操作独占创建、还没移交给恢复日志的文件。
+// 先关闭句柄再回收，清理失败不能覆盖原来的下载或写入错误。
+struct PendingFile<'a>(Option<&'a Path>);
+
+impl<'a> PendingFile<'a> {
+    fn write(
+        path: &'a Path,
+        write: impl FnOnce(&mut File) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        reject_reparse(path)?;
+        let mut file = File::create_new(path).map_err(|e| format!("无法新建更新文件: {e}"))?;
+        let pending = Self(Some(path));
+        let result = write(&mut file).and_then(|_| {
+            file.sync_all()
+                .map_err(|e| format!("保存更新文件失败: {e}"))
+        });
+        drop(file);
+        result?;
+        Ok(pending)
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+
+    fn publish(self, target: &Path) -> Result<(), String> {
+        replace_path(self.0.unwrap(), target)?;
+        self.keep();
+        Ok(())
+    }
+}
+
+impl Drop for PendingFile<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     reject_reparse(path)?;
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| format!("保存更新状态失败: {e}"))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("保存更新状态失败: {e}"))?;
-    drop(file);
-    let result = replace_path(&temp, path);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    let pending = PendingFile::write(&temp, |file| {
+        file.write_all(&bytes)
+            .map_err(|e| format!("保存更新状态失败: {e}"))
+    })?;
+    pending.publish(path)
 }
 
 fn replace_path(source: &Path, destination: &Path) -> Result<(), String> {
@@ -656,13 +709,13 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn begin(
+    pub(super) fn installed_request(
+        layout: &Layout,
+        current: &Path,
         info: &crate::updater::UpdateInfo,
-        status: &Arc<Mutex<crate::updater::UpdateStatus>>,
-    ) -> Result<(), String> {
-        let layout = layout()?;
-        let current = std::env::current_exe().map_err(|e| e.to_string())?;
-        if !same_path(&current, &layout.executable) {
+        elevated: bool,
+    ) -> Result<Request, String> {
+        if !same_path(current, &layout.executable) {
             return Err(
                 "请从已安装的 AgentsPads 检查更新；下载的文件不会替换其他位置的程序".into(),
             );
@@ -671,12 +724,21 @@ mod platform {
             transaction: uuid::Uuid::new_v4().to_string(),
             version: info.version.clone(),
             target_hash: info.sha256.to_ascii_lowercase(),
-            elevated: crate::elevation::is_elevated(),
+            elevated,
             parent_pid: std::process::id(),
             parent_created: crate::elevation::process_creation_time(std::process::id())?,
         };
-        Request::parse(&request.arguments(START)[1..])?;
-        let prep_msg = if crate::elevation::is_elevated() {
+        Request::parse(&request.arguments(START)[1..])
+    }
+
+    pub(super) fn begin(
+        info: &crate::updater::UpdateInfo,
+        status: &Arc<Mutex<crate::updater::UpdateStatus>>,
+    ) -> Result<(), String> {
+        let layout = layout().map_err(|e| format!("请从已安装的 AgentsPads 检查更新。{e}"))?;
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        let request = installed_request(&layout, &current, info, crate::elevation::is_elevated())?;
+        let prep_msg = if request.elevated {
             "正在准备更新…"
         } else {
             "正在准备更新；普通模式需要一次管理员授权…"
@@ -695,6 +757,7 @@ mod platform {
                     return Err("更新状态与本次操作不一致".into());
                 }
                 if record.failed {
+                    layout.remove_status(&request.transaction);
                     return Err(record.message);
                 }
                 if record.complete {
@@ -777,17 +840,14 @@ mod platform {
         let worker_next = layout
             .updates
             .join(format!("worker-{}.tmp", request.transaction));
-        std::fs::copy(&layout.executable, &worker_next)
-            .map_err(|e| format!("准备独立更新助手失败: {e}"))?;
+        let pending = PendingFile::write(&worker_next, |out| {
+            let mut source = File::open(&layout.executable).map_err(|e| e.to_string())?;
+            std::io::copy(&mut source, out).map_err(|e| format!("准备独立更新助手失败: {e}"))?;
+            Ok(())
+        })?;
         require_hash(&worker_next, &hash_file(&layout.executable)?)?;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&worker_next)
-            .and_then(|file| file.sync_all())
-            .map_err(|e| e.to_string())?;
         reject_reparse(&layout.worker())?;
-        replace_path(&worker_next, &layout.worker())?;
+        pending.publish(&layout.worker())?;
         let _worker =
             crate::elevation::launch_same_user(&layout.worker(), &request.arguments(WORKER), true)?;
         Ok(())
@@ -800,7 +860,7 @@ mod platform {
     fn run_worker_with_download(
         layout: &Layout,
         request: &Request,
-        download_release: impl FnOnce(&str, &str, &Path, &dyn Fn(u64, u64)) -> Result<(), String>,
+        download_release: impl FnOnce(&str, &str, &mut File, &dyn Fn(u64, u64)) -> Result<(), String>,
     ) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let _operation = loop {
@@ -841,42 +901,45 @@ mod platform {
         }
         layout.publish(request, "正在下载并验证正式安装的新版本…", false, false);
         let last_progress = std::cell::Cell::new(Instant::now());
-        let download = download_release(
-            &request.version,
-            &request.target_hash,
-            &staged,
-            &|done, total| {
-                if last_progress.get().elapsed() < Duration::from_millis(250) && done != total {
-                    return;
-                }
-                last_progress.set(Instant::now());
-                let message = if total > 0 {
-                    format!("正在下载更新… {}%", done * 100 / total.max(1))
-                } else {
-                    format!("正在下载更新… {:.1} MB", done as f64 / 1048576.0)
-                };
-                layout.publish(request, &message, false, false);
-            },
-        );
-        if let Err(error) = download {
-            let _ = std::fs::remove_file(&staged);
-            return Err(error);
-        }
+        let pending = PendingFile::write(&staged, |file| {
+            download_release(
+                &request.version,
+                &request.target_hash,
+                file,
+                &|done, total| {
+                    if last_progress.get().elapsed() < Duration::from_millis(250) && done != total {
+                        return;
+                    }
+                    last_progress.set(Instant::now());
+                    let message = if total > 0 {
+                        format!("正在下载更新… {}%", done * 100 / total.max(1))
+                    } else {
+                        format!("正在下载更新… {:.1} MB", done as f64 / 1048576.0)
+                    };
+                    layout.publish(request, &message, false, false);
+                },
+            )
+        })?;
         require_hash(&staged, &request.target_hash)?;
         ensure_no_other_instances(layout, request.parent_pid)?;
+        let (previous_transaction, previous_backup_hash) = match previous.as_ref() {
+            Some(j) if j.phase == Phase::Committed => {
+                (Some(j.transaction.clone()), Some(j.previous_hash.clone()))
+            }
+            Some(j) => (
+                j.previous_transaction.clone(),
+                j.previous_backup_hash.clone(),
+            ),
+            None => (None, None),
+        };
         let mut journal = Journal {
             schema: SCHEMA,
             transaction: request.transaction.clone(),
             version: request.version.clone(),
             target_hash: request.target_hash.clone(),
             previous_hash: old_hash,
-            previous_transaction: previous.and_then(|j| {
-                if j.phase == Phase::Committed {
-                    Some(j.transaction)
-                } else {
-                    j.previous_transaction
-                }
-            }),
+            previous_transaction,
+            previous_backup_hash,
             elevated: request.elevated,
             parent_pid: request.parent_pid,
             parent_created: request.parent_created,
@@ -890,6 +953,7 @@ mod platform {
             message: "新版本已准备，尚未替换当前程序".into(),
         };
         layout.save(&journal)?;
+        pending.keep();
         layout.publish(
             request,
             "新版本已验证，正在关闭当前程序并保留备份…",
@@ -913,26 +977,40 @@ mod platform {
             )?;
             return Err(journal.message);
         }
+        // 本轮创建的进程始终用原句柄等待和关闭。退出后再按 PID 打开，
+        // 会把正常退出与查询失败混为一谈，甚至可能撞上已复用的 PID。
+        let mut launched = None;
         let result: Result<(), String> = (|| {
             layout.swap(&mut journal)?;
-            let _ = crate::elevation::ensure_firewall_allowed();
             layout.publish(
                 request,
                 "正在启动并检查新版的版本、权限和连接服务…",
                 false,
                 false,
             );
-            let candidate = launch_candidate(layout, &mut journal)?;
+            let candidate = launched.insert(launch_candidate(layout, &mut journal)?);
             if !wait_ready(
-                &candidate,
+                candidate,
                 &journal.target_hash,
                 journal.elevated,
                 &journal.transaction,
+                Some(&journal.version),
             ) {
-                stop_child(&candidate)?;
                 return Err("新版未通过启动检查".into());
             }
             layout.commit(&mut journal)?;
+            sync_committed_display(layout, &journal);
+            // 恢复后的失败版本也只在后续某一版真正启动成功后才回收。
+            if let Some(prior) = previous.filter(|j| j.phase == Phase::Restored) {
+                remove_if_verified(&layout.staged(&prior.transaction), &prior.target_hash);
+                remove_if_verified(
+                    &layout
+                        .updates
+                        .join(format!("failed-{}.exe", prior.transaction)),
+                    &prior.target_hash,
+                );
+                layout.remove_status(&prior.transaction);
+            }
             layout.publish(request, &journal.message, false, true);
             Ok(())
         })();
@@ -940,7 +1018,7 @@ mod platform {
             if journal.phase == Phase::RecoveryFailed {
                 return Err(journal.message);
             }
-            if let Err(stop_error) = stop_recorded_candidate(&journal) {
+            if let Err(stop_error) = launched.as_ref().map(stop_child).transpose() {
                 journal.phase = Phase::RecoveryFailed;
                 journal.message = format!("更新未完成：{error}；{stop_error}。旧版本备份仍保留，请关闭程序后运行安装包修复");
                 let _ = layout.save(&journal);
@@ -950,6 +1028,48 @@ mod platform {
             return Err(journal.message);
         }
         Ok(())
+    }
+
+    // Windows 应用列表只显示已经成功交接的版本。显示信息写入失败不应撤销可用的更新。
+    fn sync_committed_display(layout: &Layout, journal: &Journal) {
+        if journal.phase == Phase::Committed
+            && crate::managed_install::sync_display_version(&layout.executable, &journal.version)
+                .is_err()
+        {
+            crate::logutil::write("Windows installed apps version sync failed");
+        }
+    }
+
+    /// 0.2.8 发起的升级仍由旧版更新器提交。管理员新版在后台等它退出后再检查一次。
+    /// 不为显示信息申请额外授权，不阻塞窗口就绪，也不处理后来发起的其他更新。
+    fn sync_after_previous_worker(layout: Layout, journal: Journal) {
+        if !journal.elevated
+            || !crate::elevation::is_elevated()
+            || journal.version != crate::updater::CURRENT_VERSION
+        {
+            return;
+        }
+        let Ok(worker) = open_process(journal.worker_pid, journal.worker_created) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("installed-version".into())
+            .spawn(move || {
+                if !wait(&worker, Duration::from_secs(60)) {
+                    return;
+                }
+                let Ok(_lock) = layout.lock() else { return };
+                if let Ok(Some(committed)) = layout.load() {
+                    if committed.phase == Phase::Committed
+                        && committed.transaction == journal.transaction
+                        && committed.version == journal.version
+                        && committed.target_hash == journal.target_hash
+                        && require_hash(&layout.executable, &journal.target_hash).is_ok()
+                    {
+                        sync_committed_display(&layout, &committed);
+                    }
+                }
+            });
     }
 
     fn launch_candidate(layout: &Layout, journal: &mut Journal) -> Result<OwnedHandle, String> {
@@ -977,21 +1097,37 @@ mod platform {
                 let _ = layout.save(journal);
                 return Err(journal.message.clone());
             }
+            journal.candidate_pid = None;
+            journal.candidate_created = None;
             return Err(error);
         }
         Ok(child)
     }
 
-    fn wait_ready(child: &OwnedHandle, hash: &str, elevated: bool, challenge: &str) -> bool {
+    fn wait_ready(
+        child: &OwnedHandle,
+        hash: &str,
+        elevated: bool,
+        challenge: &str,
+        expected_version: Option<&str>,
+    ) -> bool {
         let pid = unsafe { GetProcessId(HANDLE(child.as_raw_handle())) };
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if wait(child, Duration::ZERO) {
                 return false;
             }
-            if crate::elevation::verify_ready(pid, hash, elevated, challenge) {
-                return !wait(child, Duration::from_secs(2))
-                    && crate::elevation::verify_ready(pid, hash, elevated, challenge);
+            let ready = || {
+                crate::elevation::verify_ready_version(
+                    pid,
+                    hash,
+                    elevated,
+                    challenge,
+                    expected_version,
+                )
+            };
+            if ready() {
+                return !wait(child, Duration::from_secs(2)) && ready();
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1007,8 +1143,11 @@ mod platform {
         if wait(child, Duration::from_secs(5)) {
             return Ok(());
         }
-        unsafe { TerminateProcess(HANDLE(child.as_raw_handle()), 1) }
-            .map_err(|_| "失败的新实例无法退出，已保留旧版备份；请关闭它后修复".to_string())?;
+        if unsafe { TerminateProcess(HANDLE(child.as_raw_handle()), 1) }.is_err()
+            && !wait(child, Duration::ZERO)
+        {
+            return Err("失败的新实例无法退出，已保留旧版备份；请关闭它后修复".into());
+        }
         if wait(child, Duration::from_secs(5)) {
             Ok(())
         } else {
@@ -1016,28 +1155,40 @@ mod platform {
         }
     }
 
+    // 只在上次更新被打断、已丢失原句柄时使用。先以查询权限核实进程还在，
+    // 找不到进程或创建时间不同说明原实例已退出。权限不足等错误不能当作退出。
+    fn recorded_process(pid: u32, created: u64) -> Result<Option<OwnedHandle>, String> {
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        let raw = match unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        } {
+            Ok(handle) => handle,
+            Err(err)
+                if err.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err("无法检查上次新实例，请关闭它后重试".into()),
+        };
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        if wait(&handle, Duration::ZERO) || crate::elevation::process_creation_time(pid)? != created
+        {
+            return Ok(None);
+        }
+        Ok(Some(handle))
+    }
+
     fn stop_recorded_candidate(journal: &Journal) -> Result<(), String> {
         let (Some(pid), Some(created)) = (journal.candidate_pid, journal.candidate_created) else {
             return Ok(());
         };
-        if crate::elevation::process_creation_time(pid).ok() != Some(created) {
+        let Some(original) = recorded_process(pid, created)? else {
             return Ok(());
-        }
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-                false,
-                pid,
-            )
-        }
-        .map_err(|_| "无法检查上次新实例，请关闭它后重试".to_string())?;
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        if crate::elevation::process_creation_time(pid).ok() != Some(created) {
-            return Ok(());
-        }
-        if wait(&handle, Duration::ZERO) {
-            return Ok(());
-        }
+        };
         if journal.owner_sid != crate::managed_tasks::current_user_sid()?
             || journal.owner_session != session()?
             || journal.owner_sid != crate::managed_tasks::process_user_sid(pid)?
@@ -1045,6 +1196,22 @@ mod platform {
             return Err("待恢复实例的账户或会话与本次更新不匹配，已停止关闭操作".into());
         }
         crate::elevation::validate_process(pid, journal.elevated)?;
+        // 保留查询句柄直至完成检查。如果此时进程恰好已退出，直接继续恢复。
+        let raw = match unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                false,
+                pid,
+            )
+        } {
+            Ok(handle) => handle,
+            Err(_) if wait(&original, Duration::ZERO) => return Ok(()),
+            Err(_) => return Err("无法关闭上次新实例，请关闭它后重试".into()),
+        };
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        if wait(&original, Duration::ZERO) {
+            return Ok(());
+        }
         stop_child(&handle)
     }
 
@@ -1076,6 +1243,7 @@ mod platform {
                     &journal.previous_hash,
                     journal.elevated,
                     &journal.transaction,
+                    None,
                 ) {
                     let _ = stop_child(&child);
                     return Err("旧版本文件已恢复，但未通过启动检查；请运行安装包修复".into());
@@ -1134,6 +1302,7 @@ mod platform {
                 return Err("更新助手未确认本次启动，程序已停止；请重新打开以恢复旧版本".into());
             }
             require_hash(&layout.executable, &journal.target_hash)?;
+            sync_after_previous_worker(layout, journal);
             return Ok(());
         }
         if journal.phase == Phase::RecoveryFailed {
@@ -1186,6 +1355,28 @@ mod platform {
             result: Result<(), String>,
             journal: Option<Journal>,
             evidence: serde_json::Value,
+        }
+
+        #[test]
+        fn recovery_distinguishes_exited_and_reused_processes_without_stopping_anyone() {
+            use std::os::windows::process::CommandExt;
+            // 让本测试程序只列出空集合，保留句柄以覆盖进程已退出但对象还未释放的区间。
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--list", "--exact", "no_such_test"])
+                .stdout(std::process::Stdio::null())
+                .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let created = crate::elevation::process_creation_time(pid).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert!(recorded_process(pid, created).unwrap().is_none());
+            drop(child);
+            assert!(recorded_process(pid, created).unwrap().is_none());
+            let own = std::process::id();
+            let own_created = crate::elevation::process_creation_time(own).unwrap();
+            assert!(recorded_process(own, own_created + 1).unwrap().is_none());
+            assert!(recorded_process(own, own_created).unwrap().is_some());
         }
 
         fn ready_evidence(
@@ -1287,14 +1478,8 @@ mod platform {
             };
             let result = run_worker_with_download(layout, request, |_, hash, staged, progress| {
                 require_hash(fixture, hash)?;
-                let bytes = std::fs::copy(fixture, staged).map_err(|e| e.to_string())?;
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(staged)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|e| e.to_string())?;
-                require_hash(staged, hash)?;
+                let mut input = File::open(fixture).map_err(|e| e.to_string())?;
+                let bytes = std::io::copy(&mut input, staged).map_err(|e| e.to_string())?;
                 progress(bytes, bytes);
                 Ok(())
             });
@@ -1607,6 +1792,7 @@ mod tests {
                 target_hash: hash_file(&layout.staged(&transaction)).unwrap(),
                 previous_hash: hash_file(&layout.executable).unwrap(),
                 previous_transaction: None,
+                previous_backup_hash: None,
                 elevated: false,
                 parent_pid: 1,
                 parent_created: 1,
@@ -1627,6 +1813,51 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.layout.executable.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn both_privileges_replace_only_the_registered_program_and_reject_another_copy() {
+        // 用不同的普通/管理员参数覆盖相同的正式路径，不依赖测试机实际授权。
+        let f = Fixture::new();
+        let outside = f.layout.updates.join("downloaded-copy.exe");
+        std::fs::write(&outside, b"unrelated download").unwrap();
+        for (admin, version, bytes) in [
+            (true, "0.2.9", b"first installed update"),
+            (false, "0.3.0", b"later installed update"),
+        ] {
+            let actual = f.layout.executable.clone();
+            let old = hash_file(&actual).unwrap();
+            let info = crate::updater::UpdateInfo {
+                version: version.into(),
+                tag_name: format!("v{version}"),
+                body: String::new(),
+                download_url: String::new(),
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            };
+            assert!(platform::installed_request(&f.layout, &outside, &info, admin).is_err());
+            let request = platform::installed_request(&f.layout, &actual, &info, admin).unwrap();
+            let start = Request::parse(&request.arguments(START)[1..]).unwrap();
+            let worker = Request::parse(&start.arguments(WORKER)[1..]).unwrap();
+            assert_eq!(worker.elevated, admin);
+            assert_eq!(worker.version, version);
+            assert_eq!(worker.target_hash, info.sha256);
+            let mut j = Journal {
+                transaction: worker.transaction,
+                elevated: worker.elevated,
+                version: worker.version,
+                previous_hash: old.clone(),
+                target_hash: worker.target_hash,
+                ..f.journal.clone()
+            };
+            std::fs::write(f.layout.staged(&j.transaction), bytes).unwrap();
+            f.layout.swap(&mut j).unwrap();
+            f.layout.commit(&mut j).unwrap();
+            let reopened = Layout::new(actual).unwrap();
+            require_hash(&reopened.executable, &info.sha256).unwrap();
+            require_hash(&reopened.backup(&j.transaction), &old).unwrap();
+            assert_eq!(reopened.load().unwrap().unwrap().phase, Phase::Committed);
+            assert_eq!(std::fs::read(&outside).unwrap(), b"unrelated download");
         }
     }
 
@@ -1790,10 +2021,50 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_staging_only_removes_files_created_by_this_attempt() {
+        let f = Fixture::new();
+        let existing = f.layout.staged(&f.journal.transaction);
+        assert!(PendingFile::write(&existing, |_| Ok(())).is_err());
+        require_hash(&existing, &f.journal.target_hash).unwrap();
+        let path = f.layout.staged(&uuid::Uuid::new_v4().to_string());
+        assert!(PendingFile::write(&path, |file| {
+            file.write_all(b"partial").unwrap();
+            Err("download interrupted".into())
+        })
+        .is_err());
+        assert!(!path.exists());
+        {
+            let _staged = PendingFile::write(&path, |_| Ok(())).unwrap();
+            assert!(path.exists());
+            // 模拟下载已经完成，但其他实例未退出或恢复记录无法写入。
+        }
+        assert!(!path.exists());
+        PendingFile::write(&path, |_| Ok(())).unwrap().keep();
+        assert!(path.exists());
+        require_hash(&f.layout.executable, &f.journal.previous_hash).unwrap();
+    }
+
+    #[test]
+    fn commit_does_not_delete_unverified_prior_files() {
+        let mut f = Fixture::new();
+        let prior = uuid::Uuid::new_v4().to_string();
+        let backup = f.layout.backup(&prior);
+        let status = f.layout.status(&prior);
+        std::fs::write(&backup, b"unrecognized replacement").unwrap();
+        std::fs::write(&status, b"not our status").unwrap();
+        f.journal.previous_transaction = Some(prior);
+        f.layout.swap(&mut f.journal).unwrap();
+        f.layout.commit(&mut f.journal).unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"unrecognized replacement");
+        assert_eq!(std::fs::read(status).unwrap(), b"not our status");
+    }
+
+    #[test]
     fn commit_keeps_current_backup_and_only_cleans_previous_committed_backup() {
         let mut f = Fixture::new();
         let prior = uuid::Uuid::new_v4().to_string();
         std::fs::write(f.layout.backup(&prior), b"even older build").unwrap();
+        f.journal.previous_backup_hash = Some(hash_file(&f.layout.backup(&prior)).unwrap());
         f.journal.previous_transaction = Some(prior.clone());
         f.layout.swap(&mut f.journal).unwrap();
         assert!(f.layout.backup(&prior).exists());

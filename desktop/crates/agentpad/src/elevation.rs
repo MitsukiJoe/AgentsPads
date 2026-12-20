@@ -168,11 +168,17 @@ fn preferred_mode() -> crate::launch_mode::Mode {
 }
 
 #[cfg(windows)]
-fn save_launch_mode_checked(mode: crate::launch_mode::Mode) -> Result<(), String> {
-    let path = launch_preference_path();
-    if !no_reparse_ancestors(&path) {
+pub(crate) fn validate_preference_path(path: &Path) -> Result<(), String> {
+    if !no_reparse_ancestors(path) {
         return Err("启动方式保存位置已被重定向".into());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn save_launch_mode_checked(mode: crate::launch_mode::Mode) -> Result<(), String> {
+    let path = launch_preference_path();
+    validate_preference_path(&path)?;
     crate::launch_mode::save_at(&path, mode, env!("AGENTPAD_CHANNEL"))
         .map_err(|_| "无法保存默认启动方式，请检查用户数据目录权限或安全软件提示".to_string())?;
     if preferred_mode() != mode {
@@ -214,10 +220,6 @@ impl RememberModeError {
 
 #[cfg(windows)]
 fn remember_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), RememberModeError> {
-    use windows::Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
-        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
-    };
     if !is_elevated() {
         return write_launch_mode(mode).map_err(RememberModeError::Finished);
     }
@@ -232,11 +234,42 @@ fn remember_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), RememberMo
     if crate::managed_tasks::desktop_shell_elevated().map_err(RememberModeError::Finished)? {
         return save_launch_mode_checked(mode).map_err(RememberModeError::Finished);
     }
-    let child = launch_same_user(
+    run_preference_writer(&exe, "--remember-launch-mode", mode.argument())?;
+    if preferred_mode() != mode {
+        return Err(RememberModeError::Finished(
+            "默认启动方式未能保存，请检查用户数据目录权限或安全软件提示".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn remember_tray_preference(enabled: bool) -> Result<(), String> {
+    crate::managed_tasks::validate_desktop_user()?;
+    let exe = validate_install()?;
+    if !is_elevated() || crate::managed_tasks::desktop_shell_elevated()? {
+        return crate::autostart::write_tray_preference(enabled);
+    }
+    // 和默认启动权限一样，管理员窗口经当前用户的普通权限进程保存个人设置。
+    run_preference_writer(
         &exe,
-        &["--remember-launch-mode".into(), mode.argument().into()],
-        false,
-    )?;
+        "--remember-start-in-tray",
+        if enabled { "on" } else { "off" },
+    )
+    .map_err(RememberModeError::message)?;
+    if crate::autostart::tray_preference() != enabled {
+        return Err("启动时的窗口设置未能保存".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_preference_writer(exe: &Path, flag: &str, value: &str) -> Result<(), RememberModeError> {
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+    };
+    let child = launch_same_user(exe, &[flag.into(), value.into()], false)?;
     let handle = HANDLE(child.as_raw_handle());
     if unsafe { WaitForSingleObject(handle, 20_000) } != WAIT_OBJECT_0 {
         if let Err(reason) = stop_spawned(&child) {
@@ -250,7 +283,7 @@ fn remember_launch_mode(mode: crate::launch_mode::Mode) -> Result<(), RememberMo
     }
     let mut code = 1;
     unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(|e| e.to_string())?;
-    if code != 0 || preferred_mode() != mode {
+    if code != 0 {
         return Err(RememberModeError::Finished(
             "默认启动方式未能保存，请检查用户数据目录权限或安全软件提示".into(),
         ));
@@ -429,7 +462,7 @@ fn ready_path(elevated: bool) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn read_small(path: &Path, cap: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_small(path: &Path, cap: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || !no_reparse_ancestors(path) || meta.len() > cap {
@@ -455,6 +488,7 @@ fn ready_identity_matches(
     hash: &str,
     elevated: bool,
     challenge: &str,
+    expected_version: Option<&str>,
 ) -> bool {
     record.pid != 0
         && record.created != 0
@@ -466,15 +500,29 @@ fn ready_identity_matches(
         && record.channel == env!("AGENTPAD_CHANNEL")
         && !record.build.is_empty()
         && !record.version.is_empty()
+        && expected_version.is_none_or(|version| version == record.version)
         && (challenge.is_empty() || record.challenge == challenge)
 }
 
 #[cfg(windows)]
 pub fn verify_ready(pid: u32, hash: &str, elevated: bool, challenge: &str) -> bool {
+    verify_ready_version(pid, hash, elevated, challenge, None)
+}
+
+#[cfg(windows)]
+pub fn verify_ready_version(
+    pid: u32,
+    hash: &str,
+    elevated: bool,
+    challenge: &str,
+    expected_version: Option<&str>,
+) -> bool {
     let Some(record) = read_ready(elevated) else {
         return false;
     };
-    if record.pid != pid || !ready_identity_matches(&record, hash, elevated, challenge) {
+    if record.pid != pid
+        || !ready_identity_matches(&record, hash, elevated, challenge, expected_version)
+    {
         return false;
     }
     let Some((facts, actual, path)) = process_facts(pid, record.hwnd) else {
@@ -540,6 +588,56 @@ pub fn publish_ready(hwnd: isize) -> std::io::Result<()> {
     let path = ready_path(elevated).ok_or_else(fail)?;
     std::fs::create_dir_all(path.parent().ok_or_else(fail)?)?;
     std::fs::write(path, serde_json::to_vec(&record)?)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    LeaveAlone,
+    Show,
+    AdminEntry,
+}
+
+#[cfg(any(windows, test))]
+fn window_action(
+    quiet_login: bool,
+    caller_admin: bool,
+    target_admin: bool,
+    visible: bool,
+) -> WindowAction {
+    if quiet_login {
+        WindowAction::LeaveAlone
+    } else if !caller_admin && target_admin && !visible {
+        WindowAction::AdminEntry
+    } else {
+        WindowAction::Show
+    }
+}
+
+/// 只接收已通过 verify_ready 校验的当前用户、会话、路径和构建的记录。
+#[cfg(windows)]
+fn reveal_existing(record: &ReadyRecord, quiet_login: bool) -> Result<(), String> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+    let visible = || unsafe { IsWindowVisible(HWND(record.hwnd as *mut _)).as_bool() };
+    match window_action(quiet_login, is_elevated(), record.elevated, visible()) {
+        WindowAction::LeaveAlone => return Ok(()),
+        WindowAction::Show => focus(record),
+        WindowAction::AdminEntry => {
+            // 普通快捷方式无法可靠显示已隐藏的高权限窗口。沿用已授权的固定入口，
+            // 由同权限启动进程再次校验目标、唤回原窗口后退出，不改变任何登录设置。
+            let _launch = crate::managed_tasks::run_tracked()
+                .map_err(|_| "无法唤回管理员窗口，请从系统托盘打开 AgentsPads".to_string())?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !visible() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !visible() || !window_belongs_to(record.hwnd, record.pid) {
+                return Err("管理员窗口未能显示，请从系统托盘打开 AgentsPads".into());
+            }
+            focus(record);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -821,7 +919,7 @@ fn wait_exit(process: &OwnedHandle) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn begin_switch(elevated: bool) -> Result<(), String> {
+pub fn begin_switch(elevated: bool, normal_login: bool) -> Result<(), String> {
     if elevated == is_elevated() {
         return Ok(());
     }
@@ -832,20 +930,24 @@ pub fn begin_switch(elevated: bool) -> Result<(), String> {
     if elevated && !enabled() {
         install_task(false)?;
     }
-    let args = vec![
+    let mut args = vec![
         "--switch-permission".into(),
         if elevated { "admin" } else { "normal" }.into(),
         std::process::id().to_string(),
         process_creation_time(std::process::id())?.to_string(),
         image_hash()?,
     ];
+    if !elevated && normal_login {
+        args.push("--normal-login".into());
+    }
     launch_same_user(&exe, &args, is_elevated())?;
     Ok(())
 }
 
 #[cfg(windows)]
 fn switch_worker(args: &[String]) -> Result<(), String> {
-    if args.len() != 5 || !matches!(args[1].as_str(), "normal" | "admin") {
+    let normal_login = args.len() == 6 && args[1] == "normal" && args[5] == "--normal-login";
+    if !normal_login && (args.len() != 5 || !matches!(args[1].as_str(), "normal" | "admin")) {
         return Err("权限切换参数无效".into());
     }
     let desired = args[1] == "admin";
@@ -945,6 +1047,19 @@ fn switch_worker(args: &[String]) -> Result<(), String> {
         }
         return Err(message);
     }
+    // 新窗口已经就绪、手动启动偏好已保存。利用仍持有操作锁的管理员进程
+    // 完成用户选中的附加设置。即使失败也不关闭已可用的普通权限实例。
+    if normal_login {
+        let result = crate::managed_tasks::login_startup_mode().and_then(|mode| {
+            if mode == Some(true) {
+                crate::managed_tasks::set_login_startup(true, false)?;
+            }
+            Ok(())
+        });
+        result.map_err(|e| {
+            format!("已切换到普通权限，但未能确认开机启动权限。请重新打开设置检查。{e}")
+        })?;
+    }
     Ok(())
 }
 
@@ -1008,7 +1123,6 @@ pub fn exit_if_admin_maintenance() {
         "--register-admin-launch" if args.len() == 1 => (|| {
             let _lock = maintenance_lock(true, false)?;
             crate::managed_tasks::register()?;
-            let _ = ensure_firewall_allowed();
             Ok(())
         })(),
         "--unregister-admin-launch" if args.len() == 1 => (|| {
@@ -1017,19 +1131,18 @@ pub fn exit_if_admin_maintenance() {
                 return Err("卸载清理需要管理员权限".into());
             }
             let _lock = maintenance_lock(true, false).ok();
-            remove_firewall_rules();
+            // 不能验证归属时保留规则，避免阻止损坏安装的卸载。
+            let _ = crate::firewall::apply(crate::firewall::Action::Remove);
             crate::managed_tasks::unregister_all()
         })(),
         "--configure-admin-launch" if args.len() == 1 => (|| {
             let _lock = maintenance_lock(true, false)?;
             crate::managed_tasks::register()?;
-            let _ = ensure_firewall_allowed();
             remember_launch_mode(crate::launch_mode::Mode::Admin)
                 .map_err(RememberModeError::message)
         })(),
         "--configure-normal-launch" if args.len() == 1 => (|| {
             let _lock = maintenance_lock(true, false)?;
-            let _ = ensure_firewall_allowed();
             remember_launch_mode(crate::launch_mode::Mode::Normal)
                 .map_err(RememberModeError::message)
         })(),
@@ -1043,10 +1156,31 @@ pub fn exit_if_admin_maintenance() {
                 crate::managed_tasks::set_login_startup(args[1] != "off", args[1] == "admin")
             })()
         }
-        "--repair-firewall" if args.len() == 1 => ensure_firewall_allowed(),
+        "--initialize-firewall" if args.len() == 1 && installer_running() => (|| {
+            let _lock = maintenance_lock(true, false)?;
+            crate::firewall::apply(crate::firewall::Action::Install)
+        })(),
+        "--repair-firewall" | "--restrict-firewall" if args.len() == 1 && is_elevated() => {
+            repair_firewall(if flag == "--restrict-firewall" {
+                crate::firewall::Action::Restrict
+            } else {
+                crate::firewall::Action::Repair
+            })
+        }
         "--remember-launch-mode" if args.len() == 2 => crate::launch_mode::Mode::parse(&args[1])
             .ok_or_else(|| "启动方式参数无效".to_string())
             .and_then(write_launch_mode),
+        "--remember-start-in-tray"
+            if args.len() == 2 && matches!(args[1].as_str(), "on" | "off") =>
+        {
+            (|| {
+                if is_elevated() || !installed() {
+                    return Err("仅已安装程序的普通权限助手可以保存此设置".into());
+                }
+                crate::managed_tasks::validate_desktop_user()?;
+                crate::autostart::write_tray_preference(args[1] == "on")
+            })()
+        }
         "--switch-permission" => switch_worker(&args),
         "--set-autostart"
             if args.len() == 2 && matches!(args[1].as_str(), "normal" | "admin" | "off") =>
@@ -1059,7 +1193,10 @@ pub fn exit_if_admin_maintenance() {
         _ => return,
     };
     if let Err(reason) = result {
-        if flag != "--remember-launch-mode" {
+        if !matches!(
+            flag,
+            "--remember-launch-mode" | "--remember-start-in-tray" | "--initialize-firewall"
+        ) {
             show_error(&reason);
         }
         std::process::exit(1);
@@ -1081,14 +1218,12 @@ fn launch_admin_entry() -> Result<(), String> {
     let hash = image_hash()?;
     if let Some(record) = read_ready(true) {
         if verify_ready(record.pid, &hash, true, "") {
-            focus(&record);
-            return Ok(());
+            return reveal_existing(&record, false);
         }
     }
     if let Some(record) = read_ready(false) {
         if verify_ready(record.pid, &hash, false, "") {
-            focus(&record);
-            return Ok(());
+            return reveal_existing(&record, false);
         }
     }
     if !enabled() {
@@ -1125,7 +1260,7 @@ fn startup_mode_transition(
 }
 
 #[cfg(windows)]
-pub fn prepare_startup() -> Result<bool, String> {
+pub fn prepare_startup(quiet_login: bool) -> Result<bool, String> {
     image_hash()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let follow_preference = follows_launch_preference(&args);
@@ -1165,14 +1300,14 @@ pub fn prepare_startup() -> Result<bool, String> {
         let hash = image_hash()?;
         if let Some(record) = read_ready(is_elevated()) {
             if verify_ready(record.pid, &hash, is_elevated(), "") {
-                focus(&record);
+                reveal_existing(&record, quiet_login)?;
                 return Ok(false);
             }
         }
         if let Some(record) = read_ready(!is_elevated()) {
             if verify_ready(record.pid, &hash, !is_elevated(), "") {
-                focus(&record);
-                if follow_preference {
+                reveal_existing(&record, quiet_login)?;
+                if quiet_login || follow_preference {
                     return Ok(false);
                 }
                 return Err("另一个权限的实例正在运行。请在现有窗口的设置中切换运行权限。".into());
@@ -1208,301 +1343,28 @@ pub fn prepare_startup() -> Result<bool, String> {
         }
         claim_app_slot()?;
         create_close_event()?;
-        if is_elevated() && !firewall_ready() {
-            let _ = ensure_firewall_allowed();
-        }
     }
     Ok(true)
 }
 
 #[cfg(not(windows))]
-pub fn prepare_startup() -> Result<bool, String> {
+pub fn prepare_startup(_quiet_login: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-#[cfg(any(windows, test))]
-fn normalize_fw_app_path(path: &str) -> String {
-    let trimmed = path.trim().trim_matches('"');
-    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    stripped.replace('/', "\\").to_ascii_lowercase()
-}
-
-#[cfg(any(windows, test))]
-fn fw_port_matches_9618(spec: &str) -> bool {
-    let spec = spec.trim();
-    if spec.eq_ignore_ascii_case("any") {
-        return true;
-    }
-    for part in spec.split(',') {
-        let part = part.trim();
-        if part == "9618" {
-            return true;
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            if let (Ok(a), Ok(b)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
-                if a <= 9618 && 9618 <= b {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Evaluate raw `HKLM\...\FirewallPolicy\FirewallRules` values for `target_exe`.
-/// Returns `true` iff no active inbound TCP rule blocks port 9618 on Private/Public
-/// AND active inbound allow rule(s) cover both Private (`0b010`) and Public (`0b100`).
-#[cfg(any(windows, test))]
-pub fn evaluate_firewall_rules<'a>(
-    target_exe: &str,
-    rules: impl IntoIterator<Item = &'a str>,
-) -> bool {
-    let target = normalize_fw_app_path(target_exe);
-    if target.is_empty() {
-        return true;
-    }
-    let mut allowed_profiles: u8 = 0;
-
-    for raw in rules {
-        let mut active = true;
-        let mut dir_in = false;
-        let mut action_allow: Option<bool> = None;
-        let mut proto_tcp = true;
-        let mut port_matches = true;
-        let mut app: Option<&str> = None;
-        let mut profile_mask: u8 = 0;
-        let mut has_profile = false;
-
-        for token in raw.split('|') {
-            let Some((k, v)) = token.split_once('=') else {
-                continue;
-            };
-            if k.eq_ignore_ascii_case("Active") {
-                active = v.trim().eq_ignore_ascii_case("TRUE");
-            } else if k.eq_ignore_ascii_case("Dir") {
-                dir_in = v.trim().eq_ignore_ascii_case("In");
-            } else if k.eq_ignore_ascii_case("Action") {
-                if v.trim().eq_ignore_ascii_case("Allow") {
-                    action_allow = Some(true);
-                } else if v.trim().eq_ignore_ascii_case("Block") {
-                    action_allow = Some(false);
-                }
-            } else if k.eq_ignore_ascii_case("Protocol") {
-                let v = v.trim();
-                proto_tcp = v.eq_ignore_ascii_case("Any") || v == "6";
-            } else if k.eq_ignore_ascii_case("LPort") {
-                port_matches = fw_port_matches_9618(v);
-            } else if k.eq_ignore_ascii_case("App") {
-                app = Some(v);
-            } else if k.eq_ignore_ascii_case("Profile") {
-                has_profile = true;
-                for item in v.split(',') {
-                    let p = item.trim();
-                    if p.eq_ignore_ascii_case("Domain") {
-                        profile_mask |= 0b001;
-                    } else if p.eq_ignore_ascii_case("Private") {
-                        profile_mask |= 0b010;
-                    } else if p.eq_ignore_ascii_case("Public") {
-                        profile_mask |= 0b100;
-                    } else if p.eq_ignore_ascii_case("Any") {
-                        profile_mask |= 0b111;
-                    }
-                }
-            }
-        }
-
-        if !active || !dir_in || !proto_tcp || !port_matches {
-            continue;
-        }
-        let Some(app_path) = app else {
-            continue;
-        };
-        if normalize_fw_app_path(app_path) != target {
-            continue;
-        }
-        let mask = if has_profile { profile_mask } else { 0b111 };
-        match action_allow {
-            Some(false) if (mask & 0b110) != 0 => return false,
-            Some(true) => allowed_profiles |= mask,
-            _ => {}
-        }
-    }
-
-    (allowed_profiles & 0b110) == 0b110
-}
-
 #[cfg(windows)]
-pub fn firewall_ready() -> bool {
-    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-        KEY_WOW64_64KEY, REG_SZ,
+pub fn repair_firewall(action: crate::firewall::Action) -> Result<(), String> {
+    let argument = match action {
+        crate::firewall::Action::Repair => "--repair-firewall",
+        crate::firewall::Action::Restrict => "--restrict-firewall",
+        _ => return Err("不支持的防火墙操作".into()),
     };
-
-    let target = match installed_executable()
-        .or_else(|_| std::env::current_exe().map_err(|e| e.to_string()))
-    {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => return true,
-    };
-
-    const FW_KEY: &str =
-        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
-    let mut raw_key = HKEY::default();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            &windows::core::HSTRING::from(FW_KEY),
-            None,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut raw_key,
-        )
-    }
-    .is_err()
-    {
-        return true;
-    }
-
-    struct KeyGuard(HKEY);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-    let key = KeyGuard(raw_key);
-
-    let mut rules = Vec::new();
-    let mut name_buf = vec![0u16; 512];
-    let mut data_buf = vec![0u8; 4096];
-    let mut index: u32 = 0;
-
-    loop {
-        let mut name_len = name_buf.len() as u32;
-        let mut data_len = data_buf.len() as u32;
-        let mut val_type: u32 = 0;
-        let err = unsafe {
-            RegEnumValueW(
-                key.0,
-                index,
-                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                &mut name_len,
-                None,
-                Some(&mut val_type),
-                Some(data_buf.as_mut_ptr()),
-                Some(&mut data_len),
-            )
-        };
-        if err == ERROR_MORE_DATA {
-            if name_len as usize >= name_buf.len() {
-                name_buf.resize(name_len as usize + 64, 0);
-            }
-            if data_len as usize > data_buf.len() {
-                data_buf.resize(data_len as usize + 256, 0);
-            }
-            continue;
-        }
-        if err == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if err != ERROR_SUCCESS {
-            return true;
-        }
-        index += 1;
-        if val_type != REG_SZ.0 || data_len < 2 {
-            continue;
-        }
-        let u16_slice: Vec<u16> = data_buf[..data_len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&w| w != 0)
-            .collect();
-        rules.push(String::from_utf16_lossy(&u16_slice));
-    }
-
-    evaluate_firewall_rules(&target, rules.iter().map(String::as_str))
-}
-
-#[cfg(not(windows))]
-pub fn firewall_ready() -> bool {
-    true
-}
-
-#[cfg(windows)]
-fn run_netsh(args: &[&str]) -> Result<std::process::ExitStatus, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let netsh = sys_root.join("System32").join("netsh.exe");
-    std::process::Command::new(netsh)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("无法执行 netsh：{e}"))
-}
-
-#[cfg(windows)]
-pub fn ensure_firewall_allowed() -> Result<(), String> {
-    let exe = validate_install().or_else(|_| installed_executable())?;
-    let exe_str = exe.to_string_lossy().into_owned();
-    let prog_arg = format!("program={exe_str}");
-    let _ = run_netsh(&[
-        "advfirewall",
-        "firewall",
-        "delete",
-        "rule",
-        "name=all",
-        &prog_arg,
-    ]);
-    let status = run_netsh(&[
-        "advfirewall",
-        "firewall",
-        "add",
-        "rule",
-        "name=AgentsPads",
-        "dir=in",
-        "action=allow",
-        &prog_arg,
-        "protocol=TCP",
-        "localport=9618",
-        "profile=any",
-        "enable=yes",
-    ])?;
-    if !status.success() || !firewall_ready() {
-        return Err("未能写入 Windows 防火墙放行规则".into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn remove_firewall_rules() {
-    if let Ok(exe) = installed_executable() {
-        let prog_arg = format!("program={}", exe.to_string_lossy());
-        let _ = run_netsh(&[
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            "name=all",
-            &prog_arg,
-        ]);
-    }
-}
-
-#[cfg(windows)]
-pub fn repair_firewall() -> Result<(), String> {
     if is_elevated() {
-        return ensure_firewall_allowed();
+        let _operation = operation_lock()?;
+        return crate::firewall::apply(action);
     }
     let exe = validate_install()?;
-    shell_exec_wait(exe.as_os_str(), "--repair-firewall").map_err(String::from)?;
-    if !firewall_ready() {
-        return Err("Windows 防火墙规则仍未生效，请检查安全软件设置".into());
-    }
-    Ok(())
+    shell_exec_wait(exe.as_os_str(), argument).map_err(String::from)
 }
 
 #[cfg(windows)]
@@ -1535,6 +1397,30 @@ mod tests {
         std::fs::remove_file(&pending).unwrap();
         assert!(ensure_launch_initialized(&executable).is_ok());
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn tray_reveal_uses_existing_authorization_only_for_a_hidden_admin_window() {
+        for caller_admin in [true, false] {
+            for target_admin in [true, false] {
+                for visible in [true, false] {
+                    assert_eq!(
+                        window_action(true, caller_admin, target_admin, visible),
+                        WindowAction::LeaveAlone
+                    );
+                    let expected = if (caller_admin, target_admin, visible) == (false, true, false)
+                    {
+                        WindowAction::AdminEntry
+                    } else {
+                        WindowAction::Show
+                    };
+                    assert_eq!(
+                        window_action(false, caller_admin, target_admin, visible),
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1571,13 +1457,32 @@ mod tests {
         }
     }
     #[test]
+    fn update_rejects_a_wrong_reported_version_even_with_expected_image() {
+        let r = ready();
+        assert!(!ready_identity_matches(
+            &r,
+            &r.image_hash,
+            true,
+            "attempt-one",
+            Some("0.2.9")
+        ));
+        assert!(ready_identity_matches(
+            &r,
+            &r.image_hash,
+            true,
+            "attempt-one",
+            Some(&r.version)
+        ));
+    }
+    #[test]
     fn same_version_different_image_is_rejected() {
         let r = ready();
         assert!(!ready_identity_matches(
             &r,
             &"b".repeat(64),
             true,
-            "attempt-one"
+            "attempt-one",
+            None
         ));
     }
     #[test]
@@ -1587,19 +1492,22 @@ mod tests {
             &r,
             &r.image_hash,
             true,
-            "attempt-one"
+            "attempt-one",
+            None
         ));
         assert!(!ready_identity_matches(
             &r,
             &r.image_hash,
             false,
-            "attempt-one"
+            "attempt-one",
+            None
         ));
         assert!(!ready_identity_matches(
             &r,
             &r.image_hash,
             true,
-            "old-attempt"
+            "old-attempt",
+            None
         ));
     }
     #[test]
@@ -1610,44 +1518,14 @@ mod tests {
             &r,
             &r.image_hash,
             true,
-            "attempt-one"
+            "attempt-one",
+            None
         ));
     }
     #[test]
     fn windows_arguments_quote_backslashes_and_quotes() {
         assert_eq!(quote_arg("C:\\a b\\"), "\"C:\\a b\\\\\"");
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
-    }
-
-    #[test]
-    fn firewall_evaluator_catches_block_and_missing_profiles() {
-        let exe = r"D:\AgentsPads\agentspads.exe";
-        assert!(!evaluate_firewall_rules(exe, std::iter::empty()));
-
-        let private_only = [
-            r"v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=9618|Profile=Private|App=D:\AgentsPads\agentspads.exe|Name=AgentsPads|",
-        ];
-        assert!(!evaluate_firewall_rules(exe, private_only));
-
-        let both_profiles_plus_unrelated_udp_block = [
-            r"v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=9618|Profile=Private|Profile=Public|App=d:\agentspads\agentspads.exe|Name=AgentsPads|",
-            r"v2.10|Action=Block|Active=TRUE|Dir=In|Protocol=17|Profile=Private|App=D:\agentspads\agentspads.exe|Name=AgentsPads|",
-        ];
-        assert!(evaluate_firewall_rules(
-            exe,
-            both_profiles_plus_unrelated_udp_block
-        ));
-
-        let blocked_by_query_user = [
-            r"v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=9618|App=D:\AgentsPads\agentspads.exe|Name=AgentsPads|",
-            r"v2.10|Action=Block|Active=TRUE|Dir=In|Protocol=6|Profile=Private|App=D:\agentspads\agentspads.exe|Name=AgentsPads|Defer=User|",
-        ];
-        assert!(!evaluate_firewall_rules(exe, blocked_by_query_user));
-
-        let allow_all_profiles = [
-            r"v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=9618|App=D:\AgentsPads\agentspads.exe|Name=AgentsPads|",
-        ];
-        assert!(evaluate_firewall_rules(exe, allow_all_profiles));
     }
 
     #[test]

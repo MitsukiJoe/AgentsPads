@@ -2,6 +2,8 @@
 
 mod autostart;
 mod elevation;
+#[cfg(windows)]
+mod firewall;
 mod handle;
 mod identity;
 #[cfg(any(windows, test))]
@@ -62,7 +64,10 @@ fn main() -> eframe::Result {
     if let Err(reason) = managed_update::recover_before_start() {
         return show_port_conflict_failure(&reason);
     }
-    match elevation::prepare_startup() {
+    let login = autostart::login_launch();
+    let start_in_tray = autostart::tray_preference();
+    let quiet_login = login && start_in_tray;
+    match elevation::prepare_startup(quiet_login) {
         Ok(true) => {}
         Ok(false) => return Ok(()),
         Err(reason) => return show_port_conflict_failure(&reason),
@@ -136,6 +141,7 @@ fn main() -> eframe::Result {
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([ui::WINDOW_W, 860.0])
         .with_title("AgentsPads")
+        .with_active(!quiet_login)
         .with_resizable(false);
     #[cfg(target_os = "windows")]
     let viewport = {
@@ -151,7 +157,14 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "AgentsPads",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::PairingApp::new(cc, state)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::PairingApp::new(
+                cc,
+                state,
+                login,
+                start_in_tray,
+            )))
+        }),
     );
     #[cfg(all(windows, feature = "perf-probe"))]
     if let Some(probe) = perf_probe::active() {

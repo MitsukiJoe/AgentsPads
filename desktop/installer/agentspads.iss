@@ -60,12 +60,9 @@ SelectTasksLabel2=管理员模式与开机启动均可随时在应用设置中�
 FinishedLabel=AgentsPads 已安装。%n%n请从开始菜单或桌面打开“AgentsPads”，之后会按设置中选定的权限启动。%n%n安装程序不会自动启动应用；管理员模式与开机启动均可随时在应用设置中调整。
 
 [Tasks]
-Name: "adminlaunch"; Description: "管理员启动 — 启用操控所有窗口的能力"
+Name: "adminlaunch"; Description: "管理员启动 — 启用操控所有窗口的能力"; Flags: unchecked
 Name: "autostart"; Description: "开机自动启动 — 登录系统时自动启动 AgentsPads"
 Name: "desktopicon"; Description: "创建桌面快捷方式"
-
-[InstallDelete]
-Type: files; Name: "{commondesktop}\AgentsPads.lnk"; Tasks: not desktopicon
 
 [Files]
 Source: "validate-install-root.ps1"; Flags: dontcopy
@@ -76,7 +73,7 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignor
 
 [Icons]
 Name: "{group}\AgentsPads"; Filename: "{app}\agentspads.exe"; WorkingDir: "{app}"; AppUserModelID: "app.agentspads"
-Name: "{commondesktop}\AgentsPads"; Filename: "{app}\agentspads.exe"; WorkingDir: "{app}"; AppUserModelID: "app.agentspads"; Tasks: desktopicon
+Name: "{commondesktop}\AgentsPads"; Filename: "{app}\agentspads.exe"; WorkingDir: "{app}"; AppUserModelID: "app.agentspads"; Tasks: desktopicon; Check: CanCreateDesktopShortcut; Flags: uninsneveruninstall
 
 [Code]
 var
@@ -90,6 +87,8 @@ var
   ExistingInstallationDirectory: String;
   ExistingManagedInstallValid: Boolean;
   TasksPrepopulated: Boolean;
+  AdminKnown, StartupKnown, AdminWasSelected, StartupWasSelected: Boolean;
+  PreviousDesktop: Integer;
 
 function ReadLocationResult: String;
 var
@@ -143,21 +142,63 @@ begin
   Result := False;
   if Directory = '' then
     Exit;
+  // 已登记位置的 EXE 丢失也属于修复安装，保留独立的手动与登录启动偏好。
   if not FileExists(Directory + '\managed-install.json') or
-    not FileExists(Directory + '\agentspads.exe') or
     FileExists(Directory + '\launch-mode-initialization.pending') then
     Exit;
   if LoadStringFromFile(Directory + '\managed-install.json', Marker) then
     Result := Trim(String(Marker)) = '{"schema":1,"product":"AgentsPads","channel":"stable"}';
 end;
 
-function HasExplicitTasksCommandLine: Boolean;
+function ExplicitTask(const TaskName: String): Boolean;
 var
-  CmdLine: String;
+  I: Integer;
+  Arg, List: String;
 begin
-  CmdLine := LowerCase(GetCmdTail);
-  Result := (Pos('/tasks=', CmdLine) > 0) or (Pos('-tasks=', CmdLine) > 0) or
-    (Pos('/mergetasks=', CmdLine) > 0) or (Pos('-mergetasks=', CmdLine) > 0);
+  Result := True;
+  for I := 1 to ParamCount do begin
+    Arg := LowerCase(ParamStr(I));
+    if (Pos('/tasks=', Arg) = 1) or (Pos('-tasks=', Arg) = 1) then
+      Exit;
+    if (Pos('/mergetasks=', Arg) = 1) or (Pos('-mergetasks=', Arg) = 1) then begin
+      List := ',' + Copy(Arg, 13, Length(Arg)) + ',';
+      if (Pos(',' + TaskName + ',', List) > 0) or
+        (Pos(',!' + TaskName + ',', List) > 0) or (Pos(',*' + TaskName + ',', List) > 0) then
+        Exit;
+    end;
+  end;
+  Result := False;
+end;
+
+// 0 为不存在，1 为本程序入口，-1 为无法确认或经过用户定制。操作前再核对一次。
+function DesktopShortcutState: Integer;
+var
+  LinkPath, Target, Args, Working: String;
+  Shell, Shortcut: Variant;
+begin
+  Result := -1;
+  LinkPath := ExpandConstant('{commondesktop}\AgentsPads.lnk');
+  if not FileExists(LinkPath) then begin
+    Result := 0;
+    Exit;
+  end;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(LinkPath);
+    Target := Shortcut.TargetPath;
+    Args := Shortcut.Arguments;
+    Working := Shortcut.WorkingDirectory;
+    if (CompareText(Target, ExpandConstant('{app}\agentspads.exe')) = 0) and
+      (Trim(Args) = '') and (CompareText(RemoveBackslashUnlessRoot(Working), ExpandConstant('{app}')) = 0) then
+      Result := 1;
+  except
+    Log('Preserving an unreadable desktop shortcut.');
+  end;
+end;
+
+function CanCreateDesktopShortcut: Boolean;
+begin
+  Result := (PreviousDesktop = 0) and (DesktopShortcutState = 0);
 end;
 
 procedure PrepopulateExistingTaskSelections;
@@ -167,17 +208,48 @@ begin
   if TasksPrepopulated then
     Exit;
   TasksPrepopulated := True;
-  if (not ExistingManagedInstallValid) or HasExplicitTasksCommandLine then
-    Exit;
-  if WizardForm.TasksList.Items.Count < 3 then
-    Exit;
-  if RunLocationHelper('QueryState', ExistingInstallationDirectory) then begin
-    StateText := ReadLocationResult;
-    if StateText <> '' then begin
-      WizardForm.TasksList.Checked[0] := Pos('admin=1', StateText) > 0;
-      WizardForm.TasksList.Checked[1] := Pos('autostart=1', StateText) > 0;
-      WizardForm.TasksList.Checked[2] := Pos('desktop=1', StateText) > 0;
+  PreviousDesktop := DesktopShortcutState;
+  AdminKnown := not ExistingManagedInstallValid;
+  StartupKnown := not ExistingManagedInstallValid;
+  if ExistingManagedInstallValid then begin
+    if RunLocationHelper('QueryState', ExistingInstallationDirectory) then begin
+      StateText := ReadLocationResult;
+      AdminKnown := (Pos('admin=0;', StateText) = 1) or (Pos('admin=1;', StateText) = 1);
+      AdminWasSelected := Pos('admin=1;', StateText) = 1;
+      StartupWasSelected := (Pos(';autostart=admin', StateText) > 0) or
+        (Pos(';autostart=normal', StateText) > 0);
+      StartupKnown := StartupWasSelected or (Pos(';autostart=off', StateText) > 0);
     end;
+  end;
+  if WizardForm.TasksList.Items.Count < 3 then begin
+    // 静默安装时如无法读取勾选框，不能把向导默认值当作用户的新选择。
+    if ExistingManagedInstallValid then begin
+      AdminKnown := False;
+      StartupKnown := False;
+      PreviousDesktop := -1;
+    end;
+    Exit;
+  end;
+  if ExistingManagedInstallValid then begin
+    if not ExplicitTask('adminlaunch') then
+      WizardForm.TasksList.Checked[0] := AdminWasSelected;
+    if not ExplicitTask('autostart') then
+      WizardForm.TasksList.Checked[1] := StartupWasSelected;
+    if not ExplicitTask('desktopicon') then
+      WizardForm.TasksList.Checked[2] := PreviousDesktop = 1;
+    WizardForm.TasksList.ItemEnabled[0] := AdminKnown;
+    WizardForm.TasksList.ItemEnabled[1] := StartupKnown and AdminKnown;
+    if not (AdminKnown and StartupKnown) then
+      WizardForm.SelectTasksLabel.Caption := '部分启动设置无法读取，已保留原设置。安装后可在应用内检查。'
+    else if Pos(';autostart=admin', StateText) > 0 then
+      WizardForm.SelectTasksLabel.Caption := '登录时以管理员权限启动。只改手动启动选项不会影响开机启动。'
+    else if Pos(';autostart=normal', StateText) > 0 then
+      WizardForm.SelectTasksLabel.Caption := '登录时以普通权限启动。只改手动启动选项不会影响开机启动。';
+  end;
+  if PreviousDesktop < 0 then begin
+    WizardForm.TasksList.Checked[2] := False;
+    WizardForm.TasksList.ItemEnabled[2] := False;
+    WizardForm.TasksList.ItemCaption[2] := '已保留桌面上同名的其他快捷方式';
   end;
 end;
 
@@ -230,7 +302,7 @@ begin
       (Trim(String(Marker)) <> '{"schema":1,"product":"AgentsPads","channel":"stable"}') then
       Result := '现有安装记录不属于受支持的 AgentsPads 正式渠道。请先检查现有安装，避免覆盖其他渠道或损坏的安装。'
     else
-      HadManagedInstallation := FileExists(ExpandConstant('{app}\agentspads.exe')) and
+      HadManagedInstallation := (ExistingManagedInstallValid or FileExists(ExpandConstant('{app}\agentspads.exe'))) and
         not FileExists(ExpandConstant('{app}\launch-mode-initialization.pending'));
   end else if FileExists(ExpandConstant('{app}\agentspads.exe')) then
     Result := '目标目录内已有来源未知的程序。此次安装没有修改它。请先退出并整理旧版 AgentsPads，再重新安装。';
@@ -289,10 +361,17 @@ begin
 end;
 
 procedure ConfigureLaunchMode;
+var
+  FirewallResult: Integer;
 begin
   if not HadManagedInstallation then begin
     if not ConfigureLaunch('--configure-normal-launch', '普通启动初始化未完成') then
       Exit;
+    // 仅第一次安装尝试添加最小范围规则。未添加时由配对页说明原因，不影响启动。
+    if (ExistingInstallationDirectory = '') and
+      (not Exec(ExpandConstant('{app}\agentspads.exe'), '--initialize-firewall',
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, FirewallResult) or (FirewallResult <> 0)) then
+      Log('Private LAN rule was not added. Review the pairing page.');
     if not DeleteFile(ExpandConstant('{app}\launch-mode-initialization.pending')) then begin
       LaunchConfigurationFailed := True;
       LaunchConfigurationError := '普通启动初始化确认未完成';
@@ -301,13 +380,20 @@ begin
       Exit;
     end;
   end;
-  if WizardIsTaskSelected('adminlaunch') then begin
-    if not ConfigureLaunch('--configure-admin-launch', '管理员启动设置未完成') then
-      Exit;
-  end else if HadManagedInstallation then begin
-    if not ConfigureLaunch('--configure-normal-launch', '普通启动设置未完成') then
-      Exit;
+  if AdminKnown and ((not HadManagedInstallation) or
+    (AdminWasSelected <> WizardIsTaskSelected('adminlaunch'))) then begin
+    if WizardIsTaskSelected('adminlaunch') then begin
+      if not ConfigureLaunch('--configure-admin-launch', '管理员启动设置未完成') then
+        Exit;
+    end else if HadManagedInstallation then begin
+      if not ConfigureLaunch('--configure-normal-launch', '普通启动设置未完成') then
+        Exit;
+    end;
   end;
+  // 登录触发有独立权限。仅当登录开关确实变化时才重建或移除任务。
+  if (not StartupKnown) or (not AdminKnown) or
+    (StartupWasSelected = WizardIsTaskSelected('autostart')) then
+    Exit;
   if WizardIsTaskSelected('autostart') then begin
     if WizardIsTaskSelected('adminlaunch') then
       ConfigureLaunch('--configure-autostart admin', '开机自动启动设置未完成')
@@ -380,6 +466,10 @@ begin
       InstalledFileInvalid := True;
       SuppressibleMsgBox('所选程序已写入，但旧更新记录无法归档。为避免启动错误版本，请重新运行安装包修复；旧版恢复文件仍保留。', mbError, MB_OK, IDOK);
     end else begin
+      if (PreviousDesktop = 1) and (not WizardIsTaskSelected('desktopicon')) and
+        (DesktopShortcutState = 1) then
+        if not DeleteFile(ExpandConstant('{commondesktop}\AgentsPads.lnk')) then
+          SuppressibleMsgBox('桌面快捷方式未能删除，程序已安装。', mbInformation, MB_OK, IDOK);
       ConfigureLaunchMode;
       LegacyShortcutCleanupFailed := not RemoveLegacyAdminShortcut;
       if LegacyShortcutCleanupFailed then
@@ -439,4 +529,6 @@ begin
     SuppressibleMsgBox('启动任务已清理，但 AgentsPads 维护尚未结束。程序文件仍保留，请稍后重新卸载。', mbError, MB_OK, IDOK);
     Abort;
   end;
+  if DesktopShortcutState = 1 then
+    DeleteFile(ExpandConstant('{commondesktop}\AgentsPads.lnk'));
 end;

@@ -268,9 +268,29 @@ function Test-SavedAdminLaunchMode([byte[]]$Bytes) {
     }
 }
 
-function Format-ExistingTaskSelectionState([byte[]]$LaunchModeBytes, [bool]$ShellAlwaysElevated, [bool]$AutostartEnabled, [bool]$DesktopShortcutExists) {
+function Format-ExistingTaskSelectionState([byte[]]$LaunchModeBytes, [bool]$ShellAlwaysElevated, [ValidateSet('off','normal','admin','unknown')][string]$LoginMode) {
     $admin = $ShellAlwaysElevated -or (Test-SavedAdminLaunchMode $LaunchModeBytes)
-    return "admin=$([int]$admin);autostart=$([int]$AutostartEnabled);desktop=$([int]$DesktopShortcutExists)"
+    return "admin=$([int]$admin);autostart=$LoginMode"
+}
+
+function Get-LoginMode([string]$Sid) {
+    try {
+        # Only a confirmed missing or disabled task means "off". Do not reset tasks on query errors.
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $folder = $scheduler.GetFolder('\')
+        try { $task = $folder.GetTask("AgentsPads.Managed.$Sid.Autostart") }
+        catch {
+            if ($_.Exception.GetBaseException().HResult -eq -2147024894) { return 'off' }
+            throw
+        }
+        if (-not $task.Enabled) { return 'off' }
+        switch ($task.Definition.Principal.RunLevel) {
+            0 { return 'normal' }
+            1 { return 'admin' }
+            default { return 'unknown' }
+        }
+    } catch { return 'unknown' }
 }
 
 function Get-ExistingTaskSelectionState {
@@ -284,16 +304,12 @@ function Get-ExistingTaskSelectionState {
     $launchModeBytes = $null
     $launchModePath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)) 'AgentsPads\launch-mode.json'
     if (Test-Path -LiteralPath $launchModePath) {
-        $item = Get-Item -LiteralPath $launchModePath -Force -ErrorAction SilentlyContinue
+        $item = Get-Item -LiteralPath $launchModePath -Force -ErrorAction Stop
         if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 256) {
             $launchModeBytes = [IO.File]::ReadAllBytes($launchModePath)
-        }
+        } else { throw 'Cannot verify the current launch preference.' }
     }
-    $autostartTask = Get-ScheduledTask -TaskPath '\' -TaskName "AgentsPads.Managed.$sid.Autostart" -ErrorAction SilentlyContinue
-    $autostartEnabled = [bool]($autostartTask -and $autostartTask.State -ne 'Disabled')
-    $desktopPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'AgentsPads.lnk'
-    $desktopExists = Test-Path -LiteralPath $desktopPath
-    return Format-ExistingTaskSelectionState $launchModeBytes $shellAlwaysElevated $autostartEnabled $desktopExists
+    return Format-ExistingTaskSelectionState $launchModeBytes $shellAlwaysElevated (Get-LoginMode $sid)
 }
 
 function Write-LocationResult([string]$Text) {

@@ -64,13 +64,13 @@ $adminJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mod
 $normalJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mode":"normal"}')
 $betaJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"beta","mode":"admin"}')
 $extraJson = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"channel":"stable","mode":"admin","extra":1}')
-Assert-Equal (Format-ExistingTaskSelectionState $adminJson $false $true $false) 'admin=1;autostart=1;desktop=0'
-Assert-Equal (Format-ExistingTaskSelectionState $normalJson $false $false $true) 'admin=0;autostart=0;desktop=1'
-Assert-Equal (Format-ExistingTaskSelectionState $normalJson $true $true $true) 'admin=1;autostart=1;desktop=1'
-Assert-Equal (Format-ExistingTaskSelectionState $betaJson $false $false $false) 'admin=0;autostart=0;desktop=0'
-Assert-Equal (Format-ExistingTaskSelectionState $extraJson $false $false $false) 'admin=0;autostart=0;desktop=0'
-Assert-Equal (Format-ExistingTaskSelectionState $null $false $true $true) 'admin=0;autostart=1;desktop=1'
-if ((Get-ExistingTaskSelectionState) -notmatch '^admin=[01];autostart=[01];desktop=[01]$') {
+Assert-Equal (Format-ExistingTaskSelectionState $adminJson $false 'normal') 'admin=1;autostart=normal'
+Assert-Equal (Format-ExistingTaskSelectionState $normalJson $false 'admin') 'admin=0;autostart=admin'
+Assert-Equal (Format-ExistingTaskSelectionState $normalJson $true 'admin') 'admin=1;autostart=admin'
+Assert-Equal (Format-ExistingTaskSelectionState $betaJson $false 'off') 'admin=0;autostart=off'
+Assert-Equal (Format-ExistingTaskSelectionState $extraJson $false 'unknown') 'admin=0;autostart=unknown'
+Assert-Equal (Format-ExistingTaskSelectionState $null $false 'off') 'admin=0;autostart=off'
+if ((Get-ExistingTaskSelectionState) -notmatch '^admin=[01];autostart=(off|normal|admin|unknown)$') {
     throw 'Unexpected existing task selection state format.'
 }
 $script:Checks++
