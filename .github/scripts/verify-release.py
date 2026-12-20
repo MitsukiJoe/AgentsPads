@@ -22,7 +22,23 @@ ASSETS = {
 
 def require(condition, message):
     if not condition:
+        if __name__ == "__main__" and os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::error::{message}")
         raise SystemExit(message)
+
+
+def check_android_signer(certs):
+    # Build Tools 36 numbers signers ("Signer #1"). Version 37 labels the
+    # signature scheme ("V2 Signer:"). Count every digest before parsing its
+    # label so an unfamiliar second signer cannot be silently ignored.
+    lines = [line.strip() for line in certs.splitlines()
+             if "certificate sha-256 digest:" in line.lower()]
+    require(len(lines) == 1, "Expected one Android signing certificate")
+    match = re.fullmatch(
+        r"(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-f]{64})", lines[0], re.I
+    )
+    require(match, "Unexpected apksigner certificate format")
+    require(match[1].lower() == ANDROID_SIGNER, "Android signing identity changed")
 
 
 def check_android(version, build):
@@ -33,8 +49,7 @@ def check_android(version, build):
     apk = ASSETS["android"]
     signer = directory / ("apksigner.bat" if os.name == "nt" else "apksigner")
     certs = subprocess.check_output([signer, "verify", "--print-certs", apk], text=True)
-    hashes = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)$", certs, re.M | re.I)
-    require([h.lower() for h in hashes] == [ANDROID_SIGNER], "Android signing identity changed")
+    check_android_signer(certs)
     aapt = directory / ("aapt.exe" if os.name == "nt" else "aapt")
     badging = subprocess.check_output([aapt, "dump", "badging", apk], encoding="utf-8")
     identity = f"package: name='app.agentspads' versionCode='{build}' versionName='{version}'"

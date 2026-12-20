@@ -347,7 +347,9 @@ jobs:
         run: bash ./gradlew --no-daemon :app:testDebugUnitTest
 
       - name: Verify Android release signer and package
-        run: python3 .github/scripts/verify-release.py android
+        run: |
+          python3 .github/scripts/verify-release-test.py
+          python3 .github/scripts/verify-release.py android
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v7
