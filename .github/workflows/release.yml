@@ -32,6 +32,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test release version calculation
+        run: bash .github/scripts/next-version-test.sh
+
       - name: Calculate next patch version
         id: version
         shell: bash

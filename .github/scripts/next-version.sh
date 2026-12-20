@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 从标准输入读取已有 tag 列表，输出下一个版本号（不带 v）。
-# 规则：patch+1，逢 10 进位（patch→minor→major，major 不限）；无 tag 或最新 < 0.1.0 时取基线。
+# 仅递增补丁号（如 0.2.9 → 0.2.10）。没有有效标签或最新版本低于 0.1.0 时使用基线。
 set -euo pipefail
 
 baseline="0.1.0"
@@ -16,8 +16,6 @@ else
     version="$baseline"
   else
     patch=$((patch + 1))
-    if (( patch >= 10 )); then patch=0; minor=$((minor + 1)); fi
-    if (( minor >= 10 )); then minor=0; major=$((major + 1)); fi
     version="$major.$minor.$patch"
   fi
 fi

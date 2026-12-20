@@ -1130,10 +1130,15 @@ pub fn exit_if_admin_maintenance() {
             if !is_elevated() {
                 return Err("卸载清理需要管理员权限".into());
             }
-            let _lock = maintenance_lock(true, false).ok();
+            let lock = maintenance_lock(true, false).ok();
             // 不能验证归属时保留规则，避免阻止损坏安装的卸载。
             let _ = crate::firewall::apply(crate::firewall::Action::Remove);
-            crate::managed_tasks::unregister_all()
+            crate::managed_tasks::unregister_all()?;
+            // 单独撤销授权、维护锁冲突或其他位置的副本都不能借此清理更新文件。
+            if lock.is_some() && installer_running() && installed() {
+                crate::managed_update::cleanup_for_uninstall();
+            }
+            Ok(())
         })(),
         "--configure-admin-launch" if args.len() == 1 => (|| {
             let _lock = maintenance_lock(true, false)?;

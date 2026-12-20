@@ -164,19 +164,22 @@ fn manifest_urls() -> [String; 3] {
     ]
 }
 
-fn fetch_manifest(agent: &ureq::Agent, url: &str) -> Result<UpdateManifest, String> {
+const CHECK_FAILED: &str = "暂时无法检查更新，请稍后重试";
+const INVALID_MANIFEST: &str = "版本信息无效，请稍后重试";
+
+fn fetch_manifest(agent: &ureq::Agent, url: &str) -> Result<UpdateManifest, &'static str> {
     let response = agent
         .get(url)
         .set("User-Agent", "AgentsPads-Desktop")
         .call()
-        .map_err(|e| format!("{url}: {e}"))?;
+        .map_err(|_| CHECK_FAILED)?;
     let mut json_text = String::new();
     response
         .into_reader()
         .take(512 * 1024)
         .read_to_string(&mut json_text)
-        .map_err(|e| format!("读取更新清单失败 ({url}): {e}"))?;
-    serde_json::from_str(&json_text).map_err(|e| format!("解析更新清单失败 ({url}): {e}"))
+        .map_err(|_| CHECK_FAILED)?;
+    serde_json::from_str(&json_text).map_err(|_| INVALID_MANIFEST)
 }
 
 fn expected_asset_url(tag_name: &str, asset_name: &str) -> String {
@@ -189,13 +192,14 @@ fn valid_sha256(value: &str) -> bool {
 
 fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
     let agent = https_agent(Duration::from_secs(15))?;
-    let mut errors = Vec::new();
+    // 仍按原顺序尝试备用来源。界面只显示一条提示，不拼接各站点的网址和底层错误。
+    let mut last_error = CHECK_FAILED;
     let mut found_current = false;
     for (index, url) in manifest_urls().iter().enumerate() {
         let manifest = match fetch_manifest(&agent, url) {
             Ok(manifest) => manifest,
-            Err(e) => {
-                errors.push(e);
+            Err(message) => {
+                last_error = message;
                 continue;
             }
         };
@@ -203,7 +207,7 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
             || manifest.tag_name != format!("v{}", manifest.version)
             || parse_version(&manifest.version).is_none()
         {
-            errors.push(format!("更新清单字段无效 ({url})"));
+            last_error = INVALID_MANIFEST;
             continue;
         }
         if !is_newer_version(&manifest.version, CURRENT_VERSION) {
@@ -225,7 +229,7 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
         let expected_url = expected_asset_url(&manifest.tag_name, expected_name);
         if asset.name != expected_name || asset.url != expected_url || !valid_sha256(&asset.sha256)
         {
-            errors.push(format!("更新清单安装包字段无效 ({url})"));
+            last_error = INVALID_MANIFEST;
             continue;
         }
         let body = if manifest.body.trim().is_empty() {
@@ -244,7 +248,7 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
     if found_current {
         Ok(None)
     } else {
-        Err(format!("更新清单获取失败：{}", errors.join(" | ")))
+        Err(last_error.into())
     }
 }
 
@@ -276,8 +280,7 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
 }
 
 fn https_agent(timeout: Duration) -> Result<ureq::Agent, String> {
-    let tls =
-        ureq::native_tls::TlsConnector::new().map_err(|e| format!("初始化系统 TLS 失败: {e}"))?;
+    let tls = ureq::native_tls::TlsConnector::new().map_err(|_| "无法建立安全连接，请稍后重试")?;
     Ok(ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout(timeout)
@@ -300,12 +303,14 @@ fn download_with_progress(
     expected_sha256: &str,
     on_progress: &dyn Fn(u64, u64),
 ) -> Result<(), String> {
+    // 有的连接中断会报读错误，有的只会提前返回 EOF。两者给用户相同的重试提示。
+    const INTERRUPTED: &str = "下载中断，请检查网络后重试";
     let agent = https_agent(Duration::from_secs(600))?;
     let response = agent
         .get(url)
         .set("User-Agent", "AgentsPads-Desktop")
         .call()
-        .map_err(|e| format!("下载失败: {e}"))?;
+        .map_err(|_| "暂时无法下载更新，请稍后重试")?;
     let total = response
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
@@ -315,26 +320,22 @@ fn download_with_progress(
     let mut done: u64 = 0;
     let mut hasher = Sha256::new();
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("下载中断: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|_| INTERRUPTED)?;
         if n == 0 {
             break;
         }
         file.write_all(&buf[..n])
-            .map_err(|e| format!("写入更新文件失败: {e}"))?;
+            .map_err(|_| "无法保存更新，请检查磁盘空间和写入权限")?;
         hasher.update(&buf[..n]);
         done += n as u64;
         on_progress(done, total);
     }
     if total > 0 && done != total {
-        return Err(format!("下载不完整（{done}/{total} 字节）"));
+        return Err(INTERRUPTED.into());
     }
     let actual_sha256 = format!("{:x}", hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "更新文件校验失败（期望 {expected_sha256}，实际 {actual_sha256}）"
-        ));
+        return Err("更新文件校验失败，请重新下载".into());
     }
     Ok(())
 }
@@ -473,6 +474,75 @@ pub fn cleanup_stale_updater_script() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_response<T>(response: &'static [u8], request: impl FnOnce(&str) -> T) -> T {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        // 让测试走实际 HTTP 客户端，覆盖库返回的错误，避免依赖外网。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/update", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(response).unwrap();
+        });
+        let result = request(&url);
+        server.join().unwrap();
+        result
+    }
+
+    fn try_download(response: &'static [u8], expected: &str) -> Result<(), String> {
+        let path =
+            std::env::temp_dir().join(format!("agentpads-download-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let result = with_response(response, |url| {
+            download_with_progress(url, &mut file, expected, &|_, _| {})
+        });
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        result
+    }
+
+    #[test]
+    fn malformed_manifest_has_a_short_message_without_parser_details() {
+        let agent = https_agent(Duration::from_secs(5)).unwrap();
+        let body = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{";
+        let err = with_response(body, |url| fetch_manifest(&agent, url)).unwrap_err();
+        assert_eq!(err, "版本信息无效，请稍后重试");
+    }
+
+    #[test]
+    fn truncated_download_has_a_short_retry_message() {
+        let body = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc";
+        assert_eq!(
+            try_download(body, &"0".repeat(64)).unwrap_err(),
+            "下载中断，请检查网络后重试"
+        );
+    }
+
+    #[test]
+    fn unavailable_download_does_not_display_the_request_url_or_server_error() {
+        let body = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            try_download(body, &"0".repeat(64)).unwrap_err(),
+            "暂时无法下载更新，请稍后重试"
+        );
+    }
+
+    #[test]
+    fn download_still_requires_an_exact_file_digest() {
+        let body = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+        assert_eq!(
+            try_download(body, &"0".repeat(64)).unwrap_err(),
+            "更新文件校验失败，请重新下载"
+        );
+        try_download(body, &format!("{:x}", Sha256::digest(b"abc"))).unwrap();
+    }
 
     #[test]
     fn updater_starts_idle() {

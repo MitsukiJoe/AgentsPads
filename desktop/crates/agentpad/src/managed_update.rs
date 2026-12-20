@@ -143,6 +143,10 @@ impl Layout {
         self.updates.join(format!("rollback-{id}.exe"))
     }
 
+    fn failed(&self, id: &str) -> PathBuf {
+        self.updates.join(format!("failed-{id}.exe"))
+    }
+
     fn status(&self, id: &str) -> PathBuf {
         self.updates.join(format!("status-{id}.json"))
     }
@@ -245,9 +249,7 @@ impl Layout {
         if self.executable.exists() {
             require_hash(&self.executable, &journal.target_hash)
                 .map_err(|_| "正式程序已被其他操作修改，已停止自动恢复并保留备份".to_string())?;
-            let failed = self
-                .updates
-                .join(format!("failed-{}.exe", journal.transaction));
+            let failed = self.failed(&journal.transaction);
             if failed.exists() {
                 return Err("失败版本保存位置已存在，已保留全部文件供修复".into());
             }
@@ -276,13 +278,24 @@ impl Layout {
         journal.message = format!("已更新至 {}，新版已通过启动检查", journal.version);
         self.save(journal)?;
         // 到这里新版已经通过就绪检查且新旧文件均已验证，才允许回收上一轮备份。
+        self.remove_previous_backup(journal);
         if let Some(previous) = &journal.previous_transaction {
-            if let Some(hash) = &journal.previous_backup_hash {
-                remove_if_verified(&self.backup(previous), hash);
-            }
             self.remove_status(previous);
         }
         Ok(())
+    }
+
+    fn remove_previous_backup(&self, journal: &Journal) {
+        if let (Some(id), Some(hash)) =
+            (&journal.previous_transaction, &journal.previous_backup_hash)
+        {
+            remove_if_verified(&self.backup(id), hash);
+        }
+    }
+
+    fn remove_failed_download(&self, journal: &Journal) {
+        remove_if_verified(&self.staged(&journal.transaction), &journal.target_hash);
+        remove_if_verified(&self.failed(&journal.transaction), &journal.target_hash);
     }
 
     fn remove_status(&self, id: &str) {
@@ -291,6 +304,38 @@ impl Layout {
         {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    fn cleanup_for_uninstall(&self) -> Result<(), String> {
+        // 从未更新过的安装不需要创建 updates 目录或任何文件。
+        if !self.updates.join("update.lock").is_file() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let journal = self.load()?;
+        let current = hash_file(&self.executable)?;
+        if let Some(record) = &journal {
+            // 日志和实际版本必须一致。恢复中、恢复失败或已被替换的现场一律保留。
+            match record.phase {
+                Phase::Committed if current.eq_ignore_ascii_case(&record.target_hash) => {
+                    remove_if_verified(&self.backup(&record.transaction), &record.previous_hash);
+                }
+                Phase::Restored if current.eq_ignore_ascii_case(&record.previous_hash) => {
+                    self.remove_failed_download(record);
+                }
+                _ => return Ok(()),
+            }
+            self.remove_previous_backup(record);
+        }
+        // 更新助手来自发起更新的主程序。下载阶段即失败时助手已换成当前版本，
+        // 但日志可能还没创建，或仍对应前一次已完成的更新。
+        let worker = self.worker();
+        if hash_file(&worker).is_ok_and(|hash| {
+            hash == current || journal.is_some_and(|j| hash.eq_ignore_ascii_case(&j.previous_hash))
+        }) {
+            let _ = std::fs::remove_file(worker);
+        }
+        Ok(())
     }
 }
 
@@ -617,6 +662,10 @@ mod platform {
     }
 
     pub(super) fn layout() -> Result<Layout, String> {
+        checked_layout(false)
+    }
+
+    pub(super) fn checked_layout(uninstalling: bool) -> Result<Layout, String> {
         let layout = Layout::new(crate::elevation::validate_install()?)?;
         match std::fs::symlink_metadata(&layout.updates) {
             Ok(metadata) => {
@@ -632,6 +681,10 @@ mod platform {
                     reject_reparse(&path)?;
                     let metadata = std::fs::symlink_metadata(&path)
                         .map_err(|e| format!("无法验证更新文件类型: {e}"))?;
+                    // 卸载只处理根下的指定文件，不进入用户子目录。更新时仍拒绝非预期目录。
+                    if uninstalling && metadata.is_dir() {
+                        continue;
+                    }
                     if !metadata.is_file() {
                         return Err("更新目录包含非预期目录或文件类型，请运行安装包修复".into());
                     }
@@ -1002,13 +1055,7 @@ mod platform {
             sync_committed_display(layout, &journal);
             // 恢复后的失败版本也只在后续某一版真正启动成功后才回收。
             if let Some(prior) = previous.filter(|j| j.phase == Phase::Restored) {
-                remove_if_verified(&layout.staged(&prior.transaction), &prior.target_hash);
-                remove_if_verified(
-                    &layout
-                        .updates
-                        .join(format!("failed-{}.exe", prior.transaction)),
-                    &prior.target_hash,
-                );
+                layout.remove_failed_download(&prior);
                 layout.remove_status(&prior.transaction);
             }
             layout.publish(request, &journal.message, false, true);
@@ -1727,6 +1774,15 @@ pub fn exit_if_maintenance() {
     }
 }
 
+/// 旧安装包卸载时也会调用主程序的任务清理入口。只在已核实的安装下尝试回收，
+/// 路径、权限或恢复记录异常时保留现场，不阻塞卸载损坏的安装。
+#[cfg(windows)]
+pub(crate) fn cleanup_for_uninstall() {
+    if let Ok(layout) = platform::checked_layout(true) {
+        let _ = layout.cleanup_for_uninstall();
+    }
+}
+
 pub fn recover_before_start() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -1814,6 +1870,108 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.layout.executable.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_verified_worker_and_recorded_rollback() {
+        let mut f = Fixture::new();
+        let layout = &f.layout;
+        drop(layout.lock().unwrap());
+        std::fs::copy(&layout.executable, layout.worker()).unwrap();
+        layout.swap(&mut f.journal).unwrap();
+        layout.commit(&mut f.journal).unwrap();
+        let backup = layout.backup(&f.journal.transaction);
+        let unrelated = layout.backup(&uuid::Uuid::new_v4().to_string());
+        // 即使另一份文件名、内容都像旧版，没有对应的事务记录也不能动。
+        std::fs::copy(&backup, &unrelated).unwrap();
+        let user_file = layout.updates.join("notes.txt");
+        std::fs::write(&user_file, b"user notes").unwrap();
+
+        layout.cleanup_for_uninstall().unwrap();
+
+        assert!(!layout.worker().exists());
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(user_file).unwrap(), b"user notes");
+        require_hash(&unrelated, &f.journal.previous_hash).unwrap();
+        require_hash(&layout.executable, &f.journal.target_hash).unwrap();
+    }
+
+    #[test]
+    fn uninstall_after_a_download_error_identifies_only_a_copy_of_the_current_program() {
+        let mut f = Fixture::new();
+        let layout = &f.layout;
+        drop(layout.lock().unwrap());
+        // 首次下载中断时还没有日志。再次下载中断时，日志仍属于上一次成功的更新。
+        std::fs::remove_file(layout.journal()).unwrap();
+        for after_commit in [false, true] {
+            if after_commit {
+                layout.swap(&mut f.journal).unwrap();
+                layout.commit(&mut f.journal).unwrap();
+            }
+            std::fs::copy(&layout.executable, layout.worker()).unwrap();
+            layout.cleanup_for_uninstall().unwrap();
+            assert!(!layout.worker().exists());
+            std::fs::write(layout.worker(), b"not our worker").unwrap();
+            layout.cleanup_for_uninstall().unwrap();
+            assert_eq!(std::fs::read(layout.worker()).unwrap(), b"not our worker");
+        }
+    }
+
+    #[test]
+    fn uninstall_after_rollback_cleans_verified_files_but_preserves_recovery_in_progress() {
+        let mut f = Fixture::new();
+        let layout = &f.layout;
+        drop(layout.lock().unwrap());
+        let prior = uuid::Uuid::new_v4().to_string();
+        let old_backup = layout.backup(&prior);
+        std::fs::write(&old_backup, b"earlier release").unwrap();
+        f.journal.previous_backup_hash = Some(hash_file(&old_backup).unwrap());
+        f.journal.previous_transaction = Some(prior);
+        std::fs::copy(&layout.executable, layout.worker()).unwrap();
+        layout.swap(&mut f.journal).unwrap();
+        layout.cleanup_for_uninstall().unwrap();
+        assert!(layout.worker().exists());
+        assert!(layout.backup(&f.journal.transaction).exists());
+        layout.restore_files(&mut f.journal).unwrap();
+        let failed = layout.failed(&f.journal.transaction);
+        for phase in [Phase::Verifying, Phase::RecoveryFailed, Phase::Prepared] {
+            f.journal.phase = phase;
+            layout.save(&f.journal).unwrap();
+            layout.cleanup_for_uninstall().unwrap();
+            assert!(layout.worker().exists() && failed.exists() && old_backup.exists());
+        }
+        f.journal.phase = Phase::Restored;
+        layout.save(&f.journal).unwrap();
+        layout.cleanup_for_uninstall().unwrap();
+        assert!(!layout.worker().exists() && !failed.exists() && !old_backup.exists());
+        require_hash(&layout.executable, &f.journal.previous_hash).unwrap();
+    }
+
+    #[test]
+    fn uninstall_keeps_unverified_files_and_skips_busy_or_broken_installations() {
+        let mut f = Fixture::new();
+        let layout = &f.layout;
+        let lock = layout.lock().unwrap();
+        std::fs::copy(&layout.executable, layout.worker()).unwrap();
+        layout.swap(&mut f.journal).unwrap();
+        layout.commit(&mut f.journal).unwrap();
+        let backup = layout.backup(&f.journal.transaction);
+
+        assert!(layout.cleanup_for_uninstall().is_err());
+        drop(lock);
+        std::fs::write(layout.journal(), b"invalid").unwrap();
+        assert!(layout.cleanup_for_uninstall().is_err());
+        layout.save(&f.journal).unwrap();
+        std::fs::write(&layout.executable, b"another build").unwrap();
+        layout.cleanup_for_uninstall().unwrap();
+        assert!(layout.worker().exists() && backup.exists());
+
+        std::fs::write(&layout.executable, b"new candidate build").unwrap();
+        std::fs::write(&backup, b"user backup").unwrap();
+        std::fs::write(layout.worker(), b"user file").unwrap();
+        layout.cleanup_for_uninstall().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"user backup");
+        assert_eq!(std::fs::read(layout.worker()).unwrap(), b"user file");
     }
 
     #[test]
